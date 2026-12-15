@@ -125,6 +125,21 @@ function overview(documents: KnowledgeDocument[], limit: number) {
   return passages
 }
 
+// Short questions often have no searchable terms. Resolve "this" to the latest
+// upload both when selecting excerpts and when asking the model to identify it.
+function refersToUpload(query: string) {
+  const normalized = query.trim().replace(/\s+/g, ' ')
+  return /^(?:what(?: is|['’]s) this(?: (?:pdf|document|file))?(?: about)?|explain this|describe this|what does this say)[?.!]*$/i.test(normalized)
+}
+
+export function buildDocumentPrompt(query: string, context: string) {
+  const question = refersToUpload(query)
+    ? 'Identify the uploaded document by filename and type, then briefly summarize its contents using specific details from the excerpts.'
+    : query
+
+  return `Uploaded document excerpts:\n${context}\n\nQuestion about the uploaded material:\n${question}`
+}
+
 export function buildRagContext(query: string, documents: KnowledgeDocument[], limit = 4, hasImages = false) {
   if (!documents.length || limit <= 0) return ''
   const lowerQuery = query.toLowerCase()
@@ -132,14 +147,24 @@ export function buildRagContext(query: string, documents: KnowledgeDocument[], l
   const asksAboutDocument = named.length > 0 || /\b(pdfs?|documents?|files?|reports?)\b/i.test(query)
   if (hasImages && !asksAboutDocument) return ''
 
-  const sources = named.length ? named : documents
+  const pdfs = /\bpdfs?\b/i.test(query)
+    ? documents.filter(doc => doc.mimeType === 'application/pdf' || /\.pdf$/i.test(doc.name))
+    : []
+  const sources = named.length ? named : pdfs.length ? pdfs : documents
+  if (refersToUpload(query)) {
+    return formatPassages(overview(sources.slice(-1), limit))
+  }
+
   const ranked = rankChunks(query, sources, limit)
   const needsOverview = /\b(summari[sz]e|summary|overview|summaries|tl;dr|main points|key takeaways)\b/i.test(query)
-  const refersToUpload = /^(what is this( about)?|explain this|describe this|what does this say)[?.!]*$/i.test(query.trim())
-  const passages = !ranked.length && (asksAboutDocument || needsOverview || refersToUpload)
+  const passages = !ranked.length && (asksAboutDocument || needsOverview)
     ? overview(sources, limit)
     : ranked
 
+  return formatPassages(passages)
+}
+
+function formatPassages(passages: Pick<RankedChunk, 'documentName' | 'chunkIndex' | 'content'>[]) {
   return passages
     .map((chunk, index) => {
       return [

@@ -1,7 +1,7 @@
 // Run with Node 22.6+ using node --experimental-strip-types --test tests/rag.test.mjs
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildRagContext, chunkText, rankChunks } from '../app/lib/rag.ts'
+import { buildDocumentPrompt, buildRagContext, chunkText, rankChunks } from '../app/lib/rag.ts'
 
 const survey = {
   id: '1',
@@ -36,4 +36,20 @@ test('unrelated chat and standalone images do not pick up old document context',
   assert.equal(buildRagContext('Who are you?', [survey]), '')
   assert.equal(buildRagContext('Read this code', [survey], 4, true), '')
   assert.match(buildRagContext('Compare this image to the Zorbin code in the PDF', [survey], 4, true), /42/)
+})
+
+test('the mobile "What is this" question identifies the latest CV instead of the chatbot', () => {
+  const cv = { id: '3', name: 'CV.pdf', chunks: ['Alex Winter, software developer in Stockholm'] }
+  for (const question of ['What is this', 'What’s this?', 'What  is this PDF about?']) {
+    const context = buildRagContext(question, [survey, cv])
+    const prompt = buildDocumentPrompt(question, context)
+    assert.match(prompt, /CV.pdf/)
+    assert.match(prompt, /Alex Winter/)
+    assert.match(prompt, /Identify the uploaded document/)
+    assert.doesNotMatch(prompt, /survey\.pdf/)
+  }
+  assert.match(buildRagContext('What is this PDF?', [cv, notes]), /Alex Winter/)
+  assert.equal(buildRagContext('What is this', [cv], 4, true), '')
+  assert.equal(buildRagContext('What is this', []), '')
+  assert.match(buildDocumentPrompt('Where does Alex work?', 'CV.pdf'), /Where does Alex work\?/)
 })
