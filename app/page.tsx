@@ -3,7 +3,8 @@
 import { useState, useRef, useEffect } from 'react'
 import ChatMessage from '@/app/components/ChatMessage'
 import LoadingDots from '@/app/components/LoadingDots'
-import { buildRagContext, chunkText, type KnowledgeDocument } from '@/app/lib/rag'
+import { isImage, MAX_VISION_IMAGES, prepareAttachment, type ImageAttachment } from '@/app/lib/attachments'
+import { buildRagContext, type KnowledgeDocument } from '@/app/lib/rag'
 
 type Message = {
   id: string
@@ -15,104 +16,11 @@ type Message = {
 
 type Theme = 'light' | 'dark' | 'gradient'
 
-type ImageAttachment = {
-  id: string
-  name: string
-  dataUrl: string
-}
-
 const CHAT_HISTORY_STORAGE_KEY = 'chatHistory'
 const CHAT_THEME_STORAGE_KEY = 'chatTheme'
 const CHAT_KNOWLEDGE_STORAGE_KEY = 'chatKnowledgeBase'
-const MAX_VISION_IMAGES = 3
-const MAX_VISION_IMAGE_BYTES = 2_500_000
-const MAX_VISION_PAYLOAD_CHARACTERS = 3_800_000
 const MODEL_PROVIDER = process.env.NEXT_PUBLIC_MODEL_PROVIDER || 'Groq AI'
 const MODEL_NAME = process.env.NEXT_PUBLIC_MODEL_NAME || 'openai/gpt-oss-20b'
-
-function readBlobAsDataUrl(blob: Blob) {
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result))
-    reader.onerror = () => reject(new Error('Failed to read the selected image'))
-    reader.readAsDataURL(blob)
-  })
-}
-
-async function prepareImageAttachment(file: File, id: string): Promise<ImageAttachment> {
-  const canUseOriginal =
-    file.size <= MAX_VISION_IMAGE_BYTES &&
-    ['image/jpeg', 'image/png'].includes(file.type)
-
-  if (canUseOriginal) {
-    return { id, name: file.name, dataUrl: await readBlobAsDataUrl(file) }
-  }
-
-  const bitmap = await createImageBitmap(file)
-  const maxDimension = 1800
-  const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height))
-  const canvas = document.createElement('canvas')
-  canvas.width = Math.max(1, Math.round(bitmap.width * scale))
-  canvas.height = Math.max(1, Math.round(bitmap.height * scale))
-  const context = canvas.getContext('2d')
-
-  if (!context) {
-    bitmap.close()
-    throw new Error(`Could not prepare ${file.name} for vision`)
-  }
-
-  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
-  bitmap.close()
-
-  let quality = 0.88
-  let compressedBlob: Blob | null = null
-
-  while (quality >= 0.5) {
-    compressedBlob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, 'image/jpeg', quality)
-    )
-
-    if (compressedBlob && compressedBlob.size <= MAX_VISION_IMAGE_BYTES) {
-      break
-    }
-
-    quality -= 0.1
-  }
-
-  if (!compressedBlob || compressedBlob.size > MAX_VISION_IMAGE_BYTES) {
-    throw new Error(`${file.name} is too large to send to the vision model`)
-  }
-
-  return { id, name: file.name, dataUrl: await readBlobAsDataUrl(compressedBlob) }
-}
-
-async function extractPdfText(file: File) {
-  const pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs')
-  pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.mjs`
-
-  const pdfData = new Uint8Array(await file.arrayBuffer())
-  const loadingTask = pdfjsLib.getDocument({ data: pdfData })
-  const pdf = await loadingTask.promise
-  const extractedPages: string[] = []
-
-  for (let pageIndex = 1; pageIndex <= pdf.numPages; pageIndex += 1) {
-    const page = await pdf.getPage(pageIndex)
-    const textContent = await page.getTextContent()
-    const pageText = textContent.items
-      .map((item) => ('str' in item ? item.str : ''))
-      .join(' ')
-      .trim()
-
-    if (pageText) {
-      extractedPages.push(pageText)
-    }
-
-    page.cleanup()
-  }
-
-  loadingTask.destroy()
-  return extractedPages.join('\n\n')
-}
 
 export default function Home() {
   const [messages, setMessages] = useState<Message[]>([])
@@ -127,7 +35,10 @@ export default function Home() {
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const uploadRef = useRef<AbortController | null>(null)
   const dragDepthRef = useRef(0)
+
+  useEffect(() => () => uploadRef.current?.abort(), [])
 
   // Load chat history from localStorage on mount
   useEffect(() => {
@@ -174,13 +85,26 @@ export default function Home() {
     if (messages.length > 0) {
       // Image data URLs are intentionally not persisted because localStorage is small.
       const messagesWithoutImages = messages.map(({ attachments, ...message }) => message)
-      localStorage.setItem(CHAT_HISTORY_STORAGE_KEY, JSON.stringify(messagesWithoutImages))
+      try {
+        localStorage.setItem(CHAT_HISTORY_STORAGE_KEY, JSON.stringify(messagesWithoutImages))
+      } catch {
+        setRagNotice('Storage full. New messages are available in this tab only.')
+      }
     }
   }, [messages])
 
   useEffect(() => {
     if (knowledgeDocuments.length > 0) {
-      localStorage.setItem(CHAT_KNOWLEDGE_STORAGE_KEY, JSON.stringify(knowledgeDocuments))
+      try {
+        // Older saved documents also contain a redundant full copy of the text.
+        const saved = knowledgeDocuments.map(({ id, name, mimeType, chunks, createdAt }) =>
+          ({ id, name, mimeType, chunks, createdAt })
+        )
+        localStorage.setItem(CHAT_KNOWLEDGE_STORAGE_KEY, JSON.stringify(saved))
+      } catch {
+        // A failed write leaves previously saved documents intact.
+        setRagNotice('Storage full. New documents are available in this tab only.')
+      }
     } else {
       localStorage.removeItem(CHAT_KNOWLEDGE_STORAGE_KEY)
     }
@@ -211,7 +135,7 @@ export default function Home() {
   }, [messages, isLoading])
 
   const sendMessage = async () => {
-    if ((!input.trim() && pendingImages.length === 0) || isLoading || isIndexingDocuments) return
+    if ((!input.trim() && pendingImages.length === 0) || isLoading || uploadRef.current) return
 
     const messageText = input.trim() || 'What is in this image?'
     const messageImages = [...pendingImages]
@@ -234,9 +158,10 @@ export default function Home() {
 
     try {
       const currentMessages = [...messages, userMessage]
-      const ragContext = buildRagContext(messageText, knowledgeDocuments, 4)
+      const ragContext = buildRagContext(messageText, knowledgeDocuments, 4, messageImages.length > 0)
       const response = await fetch('/api/chat', {
         method: 'POST',
+        signal: messageImages.length || ragContext ? AbortSignal.timeout(60_000) : undefined,
         headers: {
           'Content-Type': 'application/json',
         },
@@ -253,8 +178,8 @@ export default function Home() {
       })
 
       if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.error || 'Failed to get response')
+        const error = await response.json().catch(() => null)
+        throw new Error(error?.error || `Chat request failed (${response.status})`)
       }
 
       const data = await response.json()
@@ -268,10 +193,7 @@ export default function Home() {
 
       setMessages(prev => [...prev, assistantMessage])
       setPendingImages([])
-      const sentImageIds = new Set(messageImages.map((image) => image.id))
-      setKnowledgeDocuments((currentDocuments) =>
-        currentDocuments.filter((document) => !sentImageIds.has(document.id))
-      )
+      if (messageImages.length) setRagNotice(null)
     } catch (error) {
       console.error('Error sending message:', error)
       
@@ -316,129 +238,78 @@ export default function Home() {
     setKnowledgeDocuments((currentDocuments) =>
       currentDocuments.filter((document) => document.id !== documentId)
     )
+    setRagNotice(null)
     setPendingImages((currentImages) =>
       currentImages.filter((image) => image.id !== documentId)
     )
   }
 
   const clearKnowledgeBase = () => {
+    uploadRef.current?.abort()
     setKnowledgeDocuments([])
     setPendingImages([])
     setRagNotice('Knowledge base cleared')
   }
 
   const indexFiles = async (selectedFiles: File[]) => {
-    if (selectedFiles.length === 0) {
-      return
-    }
+    if (!selectedFiles.length || uploadRef.current || isLoading) return
 
+    const controller = new AbortController()
+    uploadRef.current = controller
+    const { signal } = controller
     setIsIndexingDocuments(true)
-    setRagNotice(null)
-
+    const cancelled = new Promise<never>((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let imageCount = pendingImages.length
+    let ready = 0
+    const errors: string[] = []
     try {
-      const indexedDocuments: KnowledgeDocument[] = []
-      const indexedImages: ImageAttachment[] = []
-      const selectedImageCount = selectedFiles.filter((file) => file.type.startsWith('image/')).length
-
-      if (pendingImages.length + selectedImageCount > MAX_VISION_IMAGES) {
-        throw new Error(`You can send up to ${MAX_VISION_IMAGES} images in one message`)
-      }
-
       for (const file of selectedFiles) {
-        const documentId = typeof crypto !== 'undefined' && crypto.randomUUID
-          ? crypto.randomUUID()
-          : `${Date.now()}-${file.name}`
-        const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
-        const isImage = file.type.startsWith('image/')
-        let extractedText = ''
+        if (isImage(file) && imageCount >= MAX_VISION_IMAGES) {
+          errors.push(`You can send up to ${MAX_VISION_IMAGES} images in one message`)
+          continue
+        }
 
-        if (isPdf) {
-          extractedText = await extractPdfText(file)
-        } else if (isImage) {
-          indexedImages.push(await prepareImageAttachment(file, documentId))
-
-          // OCR keeps screenshots searchable later, but vision attachment should
-          // still work when an image contains little or no readable text.
-          try {
-            extractedText = await fetch('/api/extract', {
-              method: 'POST',
-              body: (() => {
-                const formData = new FormData()
-                formData.append('file', file)
-                return formData
-              })(),
-            }).then(async (response) => {
-              const data = await response.json()
-              if (!response.ok) {
-                throw new Error(data.error || `Failed to process ${file.name}`)
-              }
-              return data.text as string
-            })
-          } catch (error) {
-            console.warn(`OCR was unavailable for ${file.name}; sending it to vision directly`, error)
+        const progress = (status: string) => {
+          clearTimeout(timer)
+          timer = setTimeout(() => controller.abort(new Error(`${file.name} timed out. Please try again.`)), 30_000)
+          setRagNotice(`${status} · ${file.name}`)
+        }
+        progress('Preparing')
+        try {
+          const attachment = await Promise.race([prepareAttachment(file, signal, progress), cancelled])
+          signal.throwIfAborted()
+          if ('dataUrl' in attachment) {
+            imageCount++
+            setPendingImages(current => [...current, attachment])
+          } else {
+            setKnowledgeDocuments(current => [...current, attachment])
           }
-        } else {
-          extractedText = await fetch('/api/extract', {
-            method: 'POST',
-            body: (() => {
-              const formData = new FormData()
-              formData.append('file', file)
-              return formData
-            })(),
-          }).then(async (response) => {
-            const data = await response.json()
-            if (!response.ok) {
-              throw new Error(data.error || `Failed to process ${file.name}`)
+          ready++
+        } catch (error) {
+          if (signal.aborted) {
+            if (signal.reason instanceof Error && signal.reason.name !== 'AbortError') {
+              setRagNotice(signal.reason.message)
             }
-            return data.text as string
-          })
+            return
+          }
+          errors.push(`${file.name}: ${error instanceof Error ? error.message : 'Could not read file'}`)
         }
-
-        const chunks = chunkText(extractedText)
-
-        if (chunks.length === 0 && !isImage) {
-          throw new Error(`No usable text was found in ${file.name}`)
-        }
-
-        indexedDocuments.push({
-          id: documentId,
-          name: file.name,
-          mimeType: file.type || 'application/octet-stream',
-          extractedText,
-          chunks,
-          createdAt: new Date().toISOString(),
-        })
       }
-
-      const nextPendingImages = [...pendingImages, ...indexedImages]
-      const visionPayloadCharacters = nextPendingImages.reduce(
-        (total, image) => total + image.dataUrl.length,
-        0
-      )
-
-      if (visionPayloadCharacters > MAX_VISION_PAYLOAD_CHARACTERS) {
-        throw new Error('The combined images are too large. Try fewer or smaller images.')
-      }
-
-      setKnowledgeDocuments((currentDocuments) => [...currentDocuments, ...indexedDocuments])
-      setPendingImages(nextPendingImages)
-      setRagNotice(
-        indexedImages.length > 0
-          ? `Attached ${indexedImages.length} image${indexedImages.length === 1 ? '' : 's'} for vision`
-          : `Indexed ${indexedDocuments.length} file${indexedDocuments.length === 1 ? '' : 's'} for retrieval`
-      )
-    } catch (error) {
-      console.error('Error indexing files:', error)
-      setRagNotice(error instanceof Error ? error.message : 'Failed to index uploaded files')
+      setRagNotice(errors.length ? errors.join(' · ') : `${ready} file${ready === 1 ? '' : 's'} ready`)
     } finally {
+      clearTimeout(timer)
+      uploadRef.current = null
       setIsIndexingDocuments(false)
     }
   }
 
   const handleFileSelection = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const selectedFiles = Array.from(event.target.files ?? [])
-    await indexFiles(selectedFiles)
     event.target.value = ''
+    await indexFiles(selectedFiles)
   }
 
   const hasDraggedFiles = (event: React.DragEvent<HTMLElement>) =>
@@ -477,7 +348,7 @@ export default function Home() {
     dragDepthRef.current = 0
     setIsDraggingFiles(false)
 
-    if (!isIndexingDocuments) {
+    if (!isIndexingDocuments && !isLoading) {
       void indexFiles(Array.from(event.dataTransfer.files))
     }
   }
@@ -664,17 +535,17 @@ export default function Home() {
         {/* Input Area */}
         <div className={`border-t border-gray-200 dark:border-gray-700 p-2 sm:p-4 md:p-5 transition-colors duration-300 flex-shrink-0 ${themeStyles.input}`}>
           <div className={`overflow-hidden rounded-2xl border-2 bg-white shadow-sm transition-all duration-200 dark:bg-gray-700 ${isDraggingFiles ? 'border-purple-500 ring-4 ring-purple-500/15' : 'border-gray-300 focus-within:border-purple-500 focus-within:ring-4 focus-within:ring-purple-500/10 dark:border-gray-600'}`}>
-            {knowledgeDocuments.length > 0 && (
+            {(knowledgeDocuments.length > 0 || pendingImages.length > 0) && (
               <div className="flex items-center gap-2 overflow-x-auto border-b border-gray-200 px-3 py-2 dark:border-gray-600">
                 <div className="flex min-w-0 flex-1 gap-2">
-                  {knowledgeDocuments.map((document) => (
+                  {[...knowledgeDocuments, ...pendingImages].map((document) => (
                     <div
                       key={document.id}
                       className="flex max-w-[220px] flex-none items-center gap-2 rounded-xl border border-gray-200 bg-gray-50 px-2.5 py-1.5 text-xs text-gray-700 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200"
                     >
-                      {pendingImages.find((image) => image.id === document.id) ? (
+                      {'dataUrl' in document ? (
                         <img
-                          src={pendingImages.find((image) => image.id === document.id)?.dataUrl}
+                          src={document.dataUrl}
                           alt=""
                           className="h-7 w-7 flex-none rounded-md object-cover"
                         />
@@ -709,7 +580,7 @@ export default function Home() {
               <button
                 type="button"
                 onClick={openFilePicker}
-                disabled={isIndexingDocuments}
+                disabled={isIndexingDocuments || isLoading}
                 className="flex h-9 w-9 flex-none items-center justify-center rounded-full border border-gray-300 text-gray-700 transition-all hover:bg-gray-100 active:scale-95 disabled:cursor-wait disabled:opacity-60 dark:border-gray-500 dark:text-gray-100 dark:hover:bg-gray-600 sm:h-10 sm:w-10"
                 title="Add photos and files"
                 aria-label="Add photos and files"
@@ -763,9 +634,21 @@ export default function Home() {
           </div>
           <div className="mt-1.5 flex min-h-[16px] items-center justify-center px-2 text-center text-[10px] sm:text-xs">
             {ragNotice ? (
-              <p className="font-medium text-purple-700 dark:text-purple-300">{ragNotice}</p>
+              <p role="status" className="max-h-14 overflow-y-auto break-words font-medium text-purple-700 dark:text-purple-300" title={ragNotice}>{ragNotice}</p>
             ) : (
               <p className="hidden text-gray-500 dark:text-gray-400 sm:block">Use + or drag files here • Enter to send • Shift+Enter for new line</p>
+            )}
+            {isIndexingDocuments && (
+              <button
+                type="button"
+                className="ml-2 underline"
+                onClick={() => {
+                  uploadRef.current?.abort()
+                  setRagNotice('Upload cancelled')
+                }}
+              >
+                Cancel
+              </button>
             )}
           </div>
         </div>

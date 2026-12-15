@@ -3,14 +3,16 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "predev": "node scripts/copy-pdfjs.cjs",
     "dev": "next dev",
+    "prebuild": "node scripts/copy-pdfjs.cjs",
     "build": "next build",
     "start": "next start",
     "lint": "next lint"
   },
   "dependencies": {
     "next": "^14.2.0",
-    "pdf-parse": "^2.4.5",
+    "pdfjs-dist": "5.4.296",
     "react": "^18.3.0",
     "react-dom": "^18.3.0",
     "react-markdown": "^10.1.0",

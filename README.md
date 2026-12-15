@@ -1,6 +1,6 @@
 # 🤖 AI Chatbot - Next.js + Groq API
 
-A modern, full-stack, multimodal AI chatbot built with **Next.js 14 (App Router)** and **Tailwind CSS**, powered by **Groq's lightning-fast AI API** using the **llama-3.1-8b-instant** model. The app also includes a lightweight **retrieval-augmented generation (RAG)** workflow for uploaded documents and images.
+A modern, full-stack, multimodal AI chatbot built with **Next.js 14 (App Router)** and **Tailwind CSS**, powered by **Groq's lightning-fast AI API** using the **llama-3.1-8b-instant** model. The app also includes a lightweight **retrieval-augmented generation (RAG)** workflow for uploaded documents and direct vision for images.
 
 ## 🚀 Live Demo
 
@@ -12,7 +12,7 @@ Try out the chatbot live at: [https://ai-chat-bot-eight-alpha.vercel.app/](https
 - 🎨 **Beautiful UI** with gradient backgrounds and smooth animations
 - 📱 **Responsive design** that works on mobile and desktop
 - 💾 **Persistent chat history** stored in localStorage
-- 📚 **Lightweight RAG-style retrieval** for uploaded PDFs, text files, and OCR-extracted images
+- 📚 **Lightweight RAG-style retrieval** for uploaded text-based PDFs and text files
 - 🖼️ **Multimodal support** with vision-ready image attachments
 - ⚡ **Lightning-fast responses** powered by Groq's optimized inference
 - 🌙 **Dark mode support** with system preference detection
@@ -35,7 +35,7 @@ Add the following to your `.env.local` file:
 ```env
 GROQ_API_KEY=your_groq_api_key_here
 GROQ_TEXT_MODEL=openai/gpt-oss-20b
-GROQ_VISION_MODEL=qwen/qwen3.6-27b
+GROQ_VISION_MODEL=qwen/qwen3.8-27b
 NEXT_PUBLIC_MODEL_PROVIDER=Groq AI
 NEXT_PUBLIC_MODEL_NAME=openai/gpt-oss-20b
 ```
@@ -144,7 +144,8 @@ AI-ChatBot/
 ### Frontend (`app/page.tsx`)
 - Built with React functional components and hooks
 - Uses `useState` to manage chat messages and loading state
-- Extracts text from uploaded PDFs in the browser and OCR/text from other files through `/api/extract`
+- Reads PDFs and text files locally. PDFs use a bundled PDF.js worker and show progress. For scanned PDFs without selectable text, attach the pages as images.
+- Sends up to three images directly to the vision model with the next message. Images are resized in the browser and never saved to localStorage. The chat UI skips the separate OCR endpoint.
 - Builds a retrieval context from indexed documents with chunking and relevance ranking
 - Sends POST requests to `/api/chat` with user messages and retrieved context
 - Displays messages in a scrollable chat interface
@@ -171,7 +172,7 @@ AI-ChatBot/
 - Builds a compact context block that is injected into the chat prompt
 
 ### File Extraction (`app/api/extract/route.ts`)
-- OCR for image uploads using Tesseract.js
+- Optional standalone OCR for image uploads using Tesseract.js
 - Plain text handling for `.txt`, `.md`, `.csv`, and `.json` files
 - Returns cleaned text for indexing and retrieval
 

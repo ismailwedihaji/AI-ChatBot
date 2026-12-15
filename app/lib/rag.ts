@@ -2,7 +2,6 @@ export type KnowledgeDocument = {
   id: string
   name: string
   mimeType: string
-  extractedText: string
   chunks: string[]
   createdAt: string
 }
@@ -15,7 +14,15 @@ export type RankedChunk = {
   score: number
 }
 
-const TOKEN_PATTERN = /[a-z0-9]+/g
+const TOKEN_PATTERN = new RegExp('[\\p{L}\\p{N}]+', 'gu')
+const COMMON_WORDS = new Set(
+  [
+    'it is in an of or on to me my do at by as be so if we us',
+    'the and for are was how who what where when why this that these those about from with',
+    'does did can you your please tell give have has say says show uploaded attached',
+    'file files document documents pdf pdfs summarize summarise summary overview',
+  ].join(' ').split(' ')
+)
 
 function tokenize(text: string) {
   return text.toLowerCase().match(TOKEN_PATTERN) ?? []
@@ -35,18 +42,21 @@ export function chunkText(text: string, chunkSize = 900, overlap = 150) {
     let endIndex = Math.min(startIndex + chunkSize, normalizedText.length)
 
     if (endIndex < normalizedText.length) {
-      const paragraphBreak = normalizedText.lastIndexOf('\n\n', endIndex)
+      // Search only this window. Scanning the entire prefix for missing
+      // punctuation makes large PDFs quadratic to index.
+      const windowText = normalizedText.slice(startIndex, endIndex)
+      const paragraphBreak = windowText.lastIndexOf('\n\n')
       const sentenceBreak = Math.max(
-        normalizedText.lastIndexOf('. ', endIndex),
-        normalizedText.lastIndexOf('! ', endIndex),
-        normalizedText.lastIndexOf('? ', endIndex),
-        normalizedText.lastIndexOf('\n', endIndex)
+        windowText.lastIndexOf('. '),
+        windowText.lastIndexOf('! '),
+        windowText.lastIndexOf('? '),
+        windowText.lastIndexOf('\n')
       )
 
-      if (paragraphBreak > startIndex + Math.floor(chunkSize * 0.6)) {
-        endIndex = paragraphBreak
-      } else if (sentenceBreak > startIndex + Math.floor(chunkSize * 0.5)) {
-        endIndex = sentenceBreak + 1
+      if (paragraphBreak > chunkSize * 0.6) {
+        endIndex = startIndex + paragraphBreak
+      } else if (sentenceBreak > chunkSize * 0.5) {
+        endIndex = startIndex + sentenceBreak + 1
       }
     }
 
@@ -67,29 +77,21 @@ export function chunkText(text: string, chunkSize = 900, overlap = 150) {
 }
 
 export function rankChunks(query: string, documents: KnowledgeDocument[], limit = 4) {
-  const queryTokens = Array.from(new Set(tokenize(query).filter((token) => token.length > 2)))
-  const rankedChunks: RankedChunk[] = []
+  const terms = new Set(tokenize(query).filter(token =>
+    (token.length > 1 || /^\d+$/.test(token)) && !COMMON_WORDS.has(token)
+  ))
+  if (!terms.size) return []
 
+  const phrase = query.trim().toLowerCase()
+  const rankedChunks: RankedChunk[] = []
   for (const document of documents) {
     document.chunks.forEach((content, chunkIndex) => {
-      const lowerContent = content.toLowerCase()
-      let score = 0
-
-      for (const token of queryTokens) {
-        if (lowerContent.includes(token)) {
-          score += 2
-        }
+      const matches = new Set<string>()
+      for (const token of tokenize(content)) {
+        if (terms.has(token)) matches.add(token)
       }
-
-      const contentTokens = tokenize(content)
-      for (const token of queryTokens) {
-        score += contentTokens.filter((contentToken) => contentToken === token).length
-      }
-
-      if (query.trim() && lowerContent.includes(query.toLowerCase().trim())) {
-        score += 5
-      }
-
+      // Reward coverage, so a repeated common word cannot drown out a specific fact.
+      const score = matches.size * 3 + (content.toLowerCase().includes(phrase) ? 5 : 0)
       if (score > 0) {
         rankedChunks.push({
           documentId: document.id,
@@ -106,14 +108,39 @@ export function rankChunks(query: string, documents: KnowledgeDocument[], limit 
   return sortedChunks.slice(0, limit)
 }
 
-export function buildRagContext(query: string, documents: KnowledgeDocument[], limit = 4) {
-  const rankedChunks = rankChunks(query, documents, limit)
-
-  if (rankedChunks.length === 0) {
-    return ''
+function overview(documents: KnowledgeDocument[], limit: number) {
+  // For a summary, sample the beginning, middle and end instead of selecting
+  // four adjacent chunks by accident. Share the budget across recent files.
+  const selected = documents.filter(doc => doc.chunks.length).slice(-limit)
+  const passages = []
+  for (let index = 0; index < selected.length; index++) {
+    const document = selected[index]
+    const remaining = selected.length - index
+    const count = Math.min(document.chunks.length, Math.ceil((limit - passages.length) / remaining))
+    for (let i = 0; i < count; i++) {
+      const chunkIndex = count === 1 ? 0 : Math.round(i * (document.chunks.length - 1) / (count - 1))
+      passages.push({ documentName: document.name, chunkIndex, content: document.chunks[chunkIndex] })
+    }
   }
+  return passages
+}
 
-  return rankedChunks
+export function buildRagContext(query: string, documents: KnowledgeDocument[], limit = 4, hasImages = false) {
+  if (!documents.length || limit <= 0) return ''
+  const lowerQuery = query.toLowerCase()
+  const named = documents.filter(doc => lowerQuery.includes(doc.name.toLowerCase()))
+  const asksAboutDocument = named.length > 0 || /\b(pdfs?|documents?|files?|reports?)\b/i.test(query)
+  if (hasImages && !asksAboutDocument) return ''
+
+  const sources = named.length ? named : documents
+  const ranked = rankChunks(query, sources, limit)
+  const needsOverview = /\b(summari[sz]e|summary|overview|summaries|tl;dr|main points|key takeaways)\b/i.test(query)
+  const refersToUpload = /^(what is this( about)?|explain this|describe this|what does this say)[?.!]*$/i.test(query.trim())
+  const passages = !ranked.length && (asksAboutDocument || needsOverview || refersToUpload)
+    ? overview(sources, limit)
+    : ranked
+
+  return passages
     .map((chunk, index) => {
       return [
         `Document ${index + 1}: ${chunk.documentName} (chunk ${chunk.chunkIndex + 1})`,
