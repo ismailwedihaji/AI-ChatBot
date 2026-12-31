@@ -12,3 +12,38 @@ body {
   width: 100%;
   height: 100%;
 }
+
+/* Black and white code highlighting. */
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-title,
+.hljs-built_in,
+.hljs-section,
+.hljs-name {
+  font-weight: 700;
+}
+
+.hljs-comment,
+.hljs-quote {
+  font-style: italic;
+  opacity: 0.55;
+}
+
+.hljs-string,
+.hljs-number,
+.hljs-literal,
+.hljs-regexp {
+  opacity: 0.75;
+}
+
+/* Long formulas scroll instead of widening the page. */
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.4em 0;
+}
+
+/* Dark native scrollbars and controls in dark mode. */
+.dark {
+  color-scheme: dark;
+}

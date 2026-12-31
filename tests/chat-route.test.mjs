@@ -15,7 +15,9 @@ async function loadModule(path, resolve = require) {
 }
 
 const rag = await loadModule('../app/lib/rag.ts')
-const { POST } = await loadModule('../app/api/chat/route.ts', name => name === '@/app/lib/rag' ? rag : require(name))
+const models = await loadModule('../app/lib/models.ts')
+const { POST } = await loadModule('../app/api/chat/route.ts', name =>
+  name === '@/app/lib/rag' ? rag : name === '@/app/lib/models' ? models : require(name))
 
 test('streams provider events and forwards cancellation and image history', async () => {
   const originalFetch = globalThis.fetch
@@ -59,7 +61,7 @@ test('streams provider events and forwards cancellation and image history', asyn
       body: JSON.stringify({ stream: true, messages: [{ role: 'user', content: 'Hello' }] }),
     })
     assert.equal((await POST(textRequest)).status, 200)
-    assert.equal(upstream.body.max_completion_tokens, 1024)
+    assert.equal(upstream.body.max_completion_tokens, 1500)
   } finally {
     globalThis.fetch = originalFetch
     if (originalKey === undefined) delete process.env.GROQ_API_KEY

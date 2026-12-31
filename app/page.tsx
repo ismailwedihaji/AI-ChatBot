@@ -1,21 +1,12 @@
 'use client'
 
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef, useEffect, useCallback } from 'react'
 import ChatMessage from '@/app/components/ChatMessage'
 import LoadingDots from '@/app/components/LoadingDots'
 import { isImage, MAX_VISION_IMAGES, prepareAttachment, type ImageAttachment } from '@/app/lib/attachments'
-import { buildRagContext, type KnowledgeDocument } from '@/app/lib/rag'
+import { createId, planReply, postChat, readReply, takeNotes, withRateLimit, type Message } from '@/app/lib/chat-client'
+import type { KnowledgeDocument } from '@/app/lib/rag'
 import { loadConversation, saveConversation } from '@/app/lib/chat-storage'
-
-type Message = {
-  id: string
-  role: 'user' | 'assistant'
-  content: string
-  timestamp: Date
-  attachments?: ImageAttachment[]
-  documents?: { id: string; name: string }[]
-  isError?: boolean
-}
 
 type Theme = 'light' | 'dark'
 
@@ -39,7 +30,11 @@ export default function Home() {
   const [isIndexingDocuments, setIsIndexingDocuments] = useState(false)
   const [isDraggingFiles, setIsDraggingFiles] = useState(false)
   const [ragNotice, setRagNotice] = useState<string | null>(null)
-  const messagesEndRef = useRef<HTMLDivElement>(null)
+  const [status, setStatus] = useState<string | null>(null)
+  const [atBottom, setAtBottom] = useState(true)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
+  const stickRef = useRef(true)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const uploadRef = useRef<AbortController | null>(null)
@@ -88,7 +83,8 @@ export default function Home() {
   }, [])
 
   useEffect(() => {
-    if (!hydrated || isLoading) return
+    // Streaming updates are not written, but a sent message is saved at once.
+    if (!hydrated || (isLoading && messages[messages.length - 1]?.role !== 'user')) return
     void saveConversation({ messages, documents: knowledgeDocuments, pendingImages, pendingDocumentIds }).then(() => {
       localStorage.removeItem(CHAT_HISTORY_STORAGE_KEY)
       localStorage.removeItem(CHAT_KNOWLEDGE_STORAGE_KEY)
@@ -111,33 +107,134 @@ export default function Home() {
     adjustTextareaHeight()
   }, [input])
 
-  // Auto-scroll to bottom when new messages arrive
-  useEffect(() => {
-    const scrollToBottom = () => {
-      messagesEndRef.current?.scrollIntoView()
-    }
-    
-    // Small delay to ensure DOM has updated
-    const timeoutId = setTimeout(scrollToBottom, 100)
-    return () => clearTimeout(timeoutId)
-  }, [messages, isLoading])
+  const scrollToBottom = useCallback(() => {
+    stickRef.current = true
+    setAtBottom(true)
+    const element = scrollRef.current
+    if (element) element.scrollTop = element.scrollHeight
+  }, [])
 
-  const sendMessage = async () => {
+  // Follow new content only while the reader is already at the bottom.
+  useEffect(() => {
+    const element = scrollRef.current
+    const content = contentRef.current
+    if (!element || !content) return
+    const observer = new ResizeObserver(() => {
+      if (stickRef.current) element.scrollTop = element.scrollHeight
+    })
+    observer.observe(element)
+    observer.observe(content)
+    return () => observer.disconnect()
+  }, [])
+
+  const handleScroll = () => {
+    const element = scrollRef.current
+    if (!element) return
+    stickRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 40
+    setAtBottom(stickRef.current)
+  }
+
+  const respond = async (history: Message[], userMessage: Message) => {
+    const controller = new AbortController()
+    const { signal } = controller
+    requestRef.current = controller
+    const assistantId = createId()
+    let text = ''
+    let frame = 0
+    const showReply = () => {
+      cancelAnimationFrame(frame)
+      frame = 0
+      // A cleared chat must stay empty.
+      if (!text || requestRef.current !== controller) return
+      const reply: Message = { id: assistantId, role: 'assistant', content: text, timestamp: new Date() }
+      setMessages(previous => previous.some(message => message.id === assistantId)
+        ? previous.map(message => message.id === assistantId ? { ...message, content: text } : message)
+        : [...previous, reply])
+    }
+    const append = (delta: string) => {
+      text += delta
+      setStatus(null)
+      // At most one render per frame, however fast the text arrives.
+      if (!frame) frame = requestAnimationFrame(showReply)
+    }
+
+    setMessages([...history, userMessage])
+    setIsLoading(true)
+    setStatus('Thinking…')
+    setRagNotice(null)
+    scrollToBottom()
+
+    try {
+      // Let the message appear before searching large documents.
+      await new Promise(resolve => setTimeout(resolve, 0))
+      const { retrieval, messages: requestMessages, files, usedDocumentIds, usedImageIds } = planReply(history, userMessage, knowledgeDocuments)
+      setMessages(previous => previous.map(message => message.id === userMessage.id ? { ...message, usedDocumentIds, usedImageIds } : message))
+      if (usedImageIds.length) setStatus(usedImageIds.length > 1 ? 'Analyzing images…' : 'Analyzing image…')
+      else if (retrieval.context || retrieval.sections) setStatus('Reading document…')
+
+      let context = retrieval.context
+      if (retrieval.sections) {
+        context = await takeNotes(
+          retrieval.sections,
+          section => knowledgeDocuments.find(document => document.id === section.documentId)?.notes?.[section.key],
+          (section, note) => setKnowledgeDocuments(current => current.map(document => document.id === section.documentId
+            ? { ...document, notes: { ...document.notes, [section.key]: note } }
+            : document)),
+          signal,
+          setStatus
+        )
+        setStatus('Writing the summary…')
+      }
+
+      const request = () => postChat({
+        messages: requestMessages,
+        context,
+        files,
+        stream: true,
+        ...(retrieval.sections ? { task: 'summary' } : {}),
+      }, signal)
+      const response = retrieval.sections
+        ? await withRateLimit(request, signal, left => setStatus(`Waiting ${left}s for the free rate limit…`))
+        : await request()
+
+      const notes = [retrieval.notice, response.headers.get('x-context-trimmed') ? 'Only part of the text fit in this request.' : undefined]
+      const { truncated } = await readReply(response, append)
+      if (truncated) notes.push('The answer reached the length limit. Write "continue" for the rest.')
+      showReply()
+      setRagNotice(notes.filter(Boolean).join(' ') || null)
+    } catch (error) {
+      // Stopping keeps whatever has arrived.
+      showReply()
+      if (signal.aborted || requestRef.current !== controller) return
+      console.error('Error sending message:', error)
+      setMessages(previous => [...previous, {
+        id: createId(),
+        role: 'assistant',
+        content: `Sorry, ${error instanceof Error ? error.message : 'an unknown error occurred.'}`,
+        timestamp: new Date(),
+        isError: true,
+      }])
+    } finally {
+      if (requestRef.current === controller) {
+        requestRef.current = null
+        setIsLoading(false)
+        setStatus(null)
+      }
+    }
+  }
+
+  const sendMessage = () => {
     if ((!input.trim() && pendingImages.length === 0 && pendingDocumentIds.length === 0) || isLoading || uploadRef.current || restoring) return
 
-    const messageText = input.trim() || (pendingImages.length ? 'What is in this image?' : 'Summarize this document')
-    const messageImages = [...pendingImages]
-
     const userMessage: Message = {
-      id: Date.now().toString(),
+      id: createId(),
       role: 'user',
-      content: messageText,
+      content: input.trim() || (pendingImages.length ? 'What is in this image?' : 'Summarize this document'),
       timestamp: new Date(),
-      attachments: messageImages,
+      attachments: [...pendingImages],
       documents: knowledgeDocuments.filter(document => pendingDocumentIds.includes(document.id)).map(({ id, name }) => ({ id, name })),
     }
 
-    setMessages(prev => [...prev, userMessage])
     setInput('')
     setPendingImages([])
     setPendingDocumentIds([])
@@ -145,101 +242,24 @@ export default function Home() {
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto'
     }
-    setIsLoading(true)
-    const controller = new AbortController()
-    requestRef.current = controller
-    const assistantId = crypto.randomUUID()
-
-    try {
-      const currentMessages = [...messages, userMessage]
-      const recentImages = currentMessages.flatMap(message => message.attachments ?? []).slice(-MAX_VISION_IMAGES)
-      const recentIds = new Set(recentImages.map(image => image.id))
-      const ragContext = buildRagContext(messageText, knowledgeDocuments, 4, messageImages.length > 0 && pendingDocumentIds.length === 0)
-      if (ragContext.startsWith('Only part of the document')) {
-        setRagNotice('This document exceeds the summary limit. The answer will cover only part of it.')
-      }
-      const response = await fetch('/api/chat', {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ 
-          messages: currentMessages.filter(message => !message.isError).map((message) => ({
-            role: message.role,
-            content: message.content,
-            ...((message.attachments ?? []).some(image => recentIds.has(image.id))
-              ? { images: message.attachments?.filter(image => recentIds.has(image.id)).map(image => image.dataUrl) }
-              : {}),
-          })),
-          context: ragContext,
-          stream: true,
-        }),
-      })
-
-      if (!response.ok) {
-        const error = await response.json().catch(() => null)
-        throw new Error(error?.error || `Chat request failed (${response.status})`)
-      }
-
-      let text = ''
-      const append = (delta: string) => {
-        if (!delta) return
-        text += delta
-        setMessages(previous => {
-          const exists = previous.some(message => message.id === assistantId)
-          return exists
-            ? previous.map(message => message.id === assistantId ? { ...message, content: text } : message)
-            : [...previous, { id: assistantId, role: 'assistant', content: text, timestamp: new Date() }]
-        })
-      }
-      if (response.headers.get('content-type')?.includes('application/json')) {
-        const data = await response.json()
-        append(data.reply)
-      } else {
-        if (!response.body) throw new Error('Empty response stream')
-        const reader = response.body.getReader()
-        const decoder = new TextDecoder()
-        let buffer = ''
-        let done = false
-        while (true) {
-          const part = await reader.read()
-          buffer += decoder.decode(part.value, { stream: !part.done })
-          const lines = buffer.split('\n')
-          buffer = lines.pop() ?? ''
-          for (const line of lines) {
-            if (!line.startsWith('data:')) continue
-            const data = line.slice(5).trim()
-            if (data === '[DONE]') { done = true; continue }
-            if (!data) continue
-            const event = JSON.parse(data)
-            if (event.error) throw new Error(event.error.message || 'Stream failed')
-            append(event.choices?.[0]?.delta?.content ?? '')
-          }
-          if (part.done) break
-        }
-        if (!done) throw new Error('Response stream ended unexpectedly')
-        if (!text) throw new Error('The model returned an empty response')
-      }
-      if (messageImages.length && !ragContext.startsWith('Only part of the document')) setRagNotice(null)
-    } catch (error) {
-      if (controller.signal.aborted) return
-      console.error('Error sending message:', error)
-      
-      const errorMessage: Message = {
-        id: crypto.randomUUID(),
-        role: 'assistant',
-        content: `Sorry, ${error instanceof Error ? error.message : 'an unknown error occurred.'}`,
-        timestamp: new Date(),
-        isError: true,
-      }
-
-      setMessages(prev => [...prev, errorMessage])
-    } finally {
-      if (requestRef.current === controller) requestRef.current = null
-      setIsLoading(false)
-    }
+    void respond(messages, userMessage)
   }
+
+  /** Answers a user message again, replacing everything after it. */
+  const resend = (index: number, content?: string) => {
+    const original = messages[index]
+    if (!original || isLoading || restoring) return
+    void respond(messages.slice(0, index), content === undefined ? original : { ...original, content })
+  }
+
+  const actionsRef = useRef({ regenerate: () => {}, edit: (_id: string, _content: string) => {} })
+  actionsRef.current = {
+    regenerate: () => resend(messages.map(message => message.role).lastIndexOf('user')),
+    edit: (id, content) => resend(messages.findIndex(message => message.id === id), content),
+  }
+  // Stable callbacks, so that old messages are not rendered again while streaming.
+  const regenerate = useCallback(() => actionsRef.current.regenerate(), [])
+  const editMessage = useCallback((id: string, content: string) => actionsRef.current.edit(id, content), [])
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -250,7 +270,10 @@ export default function Home() {
 
   const clearChat = () => {
     requestRef.current?.abort()
+    requestRef.current = null
     uploadRef.current?.abort()
+    setIsLoading(false)
+    setStatus(null)
     setMessages([])
     setKnowledgeDocuments([])
     setPendingImages([])
@@ -299,7 +322,6 @@ export default function Home() {
     })
     let timer: ReturnType<typeof setTimeout> | undefined
     let imageCount = pendingImages.length
-    let ready = 0
     const errors: string[] = []
     try {
       for (const file of selectedFiles) {
@@ -315,16 +337,16 @@ export default function Home() {
         }
         progress('Preparing')
         try {
-          const attachment = await Promise.race([prepareAttachment(file, signal, progress), cancelled])
+          const attachment = await Promise.race([prepareAttachment(file, signal, progress, knowledgeDocuments), cancelled])
           signal.throwIfAborted()
           if ('dataUrl' in attachment) {
             imageCount++
             setPendingImages(current => [...current, attachment])
           } else {
-            setKnowledgeDocuments(current => [...current, attachment])
-            setPendingDocumentIds(ids => [...ids, attachment.id])
+            // The same file again is already indexed; only attach it.
+            setKnowledgeDocuments(current => current.some(document => document.id === attachment.id) ? current : [...current, attachment])
+            setPendingDocumentIds(ids => ids.includes(attachment.id) ? ids : [...ids, attachment.id])
           }
-          ready++
         } catch (error) {
           if (signal.aborted) {
             if (signal.reason instanceof Error && signal.reason.name !== 'AbortError') {
@@ -335,7 +357,7 @@ export default function Home() {
           errors.push(`${file.name}: ${error instanceof Error ? error.message : 'Could not read file'}`)
         }
       }
-      setRagNotice(errors.length ? errors.join(' · ') : `${ready} file${ready === 1 ? '' : 's'} ready`)
+      setRagNotice(errors.length ? errors.join(' · ') : null)
     } finally {
       clearTimeout(timer)
       uploadRef.current = null
@@ -490,21 +512,40 @@ export default function Home() {
         />
 
         {/* Messages Container */}
-        <div className={`flex-1 min-h-0 overflow-y-auto p-4 sm:px-8 space-y-6 ${themeStyles.message}`}>
-          {messages.length === 0 ? (
-            <div className="h-full flex items-center justify-center px-4">
-              <h2 className="text-xl sm:text-3xl font-semibold text-center">How can I help you?</h2>
-            </div>
-          ) : (
-            <>
-              {messages.map((message) => (
-                <ChatMessage key={message.id} message={message} />
-              ))}
-              {isLoading && messages[messages.length - 1]?.role === 'user' && (
-                <LoadingDots />
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          <div ref={scrollRef} onScroll={handleScroll} className={`flex-1 min-h-0 overflow-y-auto p-4 sm:px-8 ${themeStyles.message}`}>
+            <div ref={contentRef} className={messages.length === 0 ? 'h-full' : 'space-y-6'}>
+              {messages.length === 0 ? (
+                <div className="h-full flex items-center justify-center px-4">
+                  <h2 className="text-xl sm:text-3xl font-semibold text-center">How can I help you?</h2>
+                </div>
+              ) : (
+                <>
+                  {messages.map((message, index) => (
+                    <ChatMessage
+                      key={message.id}
+                      message={message}
+                      streaming={isLoading && index === messages.length - 1 && message.role === 'assistant'}
+                      disabled={isLoading || restoring}
+                      isLastReply={message.role === 'assistant' && index === messages.length - 1}
+                      onRegenerate={regenerate}
+                      onEdit={editMessage}
+                    />
+                  ))}
+                  {isLoading && status && <LoadingDots label={status} />}
+                </>
               )}
-              <div ref={messagesEndRef} />
-            </>
+            </div>
+          </div>
+          {!atBottom && messages.length > 0 && (
+            <button
+              type="button"
+              onClick={scrollToBottom}
+              className="absolute bottom-2 left-1/2 flex h-9 w-9 -translate-x-1/2 items-center justify-center rounded-full border border-neutral-300 bg-white text-black dark:border-neutral-700 dark:bg-black dark:text-white"
+              aria-label="Scroll to bottom"
+            >
+              ↓
+            </button>
           )}
         </div>
 

@@ -39,9 +39,13 @@ GROQ_TEXT_MODEL=openai/gpt-oss-20b
 GROQ_VISION_MODEL=qwen/qwen3.8-27b
 NEXT_PUBLIC_MODEL_PROVIDER=Groq AI
 NEXT_PUBLIC_MODEL_NAME=openai/gpt-oss-20b
+# Optional
+GROQ_COMPLEX_MODEL=openai/gpt-oss-120b
+GROQ_TPM_LIMIT=8000
 ```
 
-- `GROQ_TEXT_MODEL` and `GROQ_VISION_MODEL` are used by the backend for chat and image requests.
+- `GROQ_TEXT_MODEL`, `GROQ_COMPLEX_MODEL` and `GROQ_VISION_MODEL` are used by the backend for simple, complex and image requests. All three have defaults.
+- `GROQ_TPM_LIMIT` is your plan's tokens-per-minute limit per model. It sizes requests until Groq reports the real limit.
 - `NEXT_PUBLIC_MODEL_PROVIDER` is displayed beside the composer, with `NEXT_PUBLIC_MODEL_NAME` in its tooltip. These do not select the backend model; use the server-side model variables.
 
 ### Getting a Groq API Key
@@ -122,10 +126,15 @@ AI-ChatBot/
 │   │   └── extract/
 │   │       └── route.ts          # OCR and text extraction route
 │   ├── components/
-│   │   ├── ChatMessage.tsx       # Individual message component
-│   │   └── LoadingDots.tsx       # Loading animation component
+│   │   ├── ChatMessage.tsx       # Individual message and its actions
+│   │   ├── Markdown.tsx          # Tables, code, math and links in replies
+│   │   ├── Chart.tsx             # Simple bar and line charts
+│   │   └── LoadingDots.tsx       # Status indicator
 │   ├── globals.css               # Global styles with Tailwind
 │   ├── lib/
+│   │   ├── attachments.ts        # Image resizing, PDF reading and OCR
+│   │   ├── chat-client.ts        # Request planning, streaming and summaries
+│   │   ├── models.ts             # Model choice and token budget
 │   │   └── rag.ts                # Chunking and retrieval helpers
 │   ├── layout.tsx                # Root layout
 │   └── page.tsx                  # Main chat UI page
@@ -146,20 +155,30 @@ AI-ChatBot/
 - Built with React functional components and hooks
 - Uses `useState` to manage chat messages and loading state
 - Reads PDFs and text files in the browser. PDFs use a bundled PDF.js worker and show progress. Pages without selectable text are rendered and sent to the app's OCR endpoint.
-- Sends up to three recent images to the vision model, including on follow-up questions. Images are resized in the browser and saved with the conversation in IndexedDB.
+- Sends up to three images to the vision model. An earlier image is sent again only when the question is about it. Images are resized in the browser and saved with the conversation in IndexedDB.
 - Builds a retrieval context from indexed documents with chunking and relevance ranking
-- Sends POST requests to `/api/chat` with user messages and retrieved context
-- Displays messages in a scrollable chat interface
+- Sends POST requests to `/api/chat` with the last 10 messages and the retrieved context (`app/lib/chat-client.ts`)
+- Re-uploading the same file reuses its extracted text (matched by SHA-256, in secure contexts)
+- Copy, Regenerate and Edit actions; stopping keeps the partial reply
 - Stores messages, images and indexed documents in IndexedDB; clearing the chat clears the conversation's document context too. Legacy localStorage history is imported.
-- Supports markdown rendering for AI responses
+- Renders tables, highlighted code, math (KaTeX) and simple bar/line charts in replies. Images in replies are not loaded.
 
 ### Backend (`app/api/chat/route.ts`)
 - Next.js API Route Handler
 - Accepts POST requests with chat messages plus optional retrieved context
 - Authenticates with Groq API using the API key from environment variables
 - Forwards requests to Groq API at `https://api.groq.com/openai/v1/chat/completions`
-- Uses model names configured in `GROQ_TEXT_MODEL` and `GROQ_VISION_MODEL`
-- Model configuration: temperature 0.7 (0.2 when answering from documents), up to 1024 output tokens for text and 1000 for vision requests
+- Picks the model without an extra API call (`app/lib/models.ts`):
+
+  | Request | Default model | Max output tokens |
+  | --- | --- | --- |
+  | Contains images | `qwen/qwen3.8-27b` | 1000 |
+  | Complex question (analysis, comparison, code, long text) or document summary | `openai/gpt-oss-120b` | 2500 |
+  | Notes on one section of a long document | `openai/gpt-oss-20b` | 700 |
+  | Everything else | `openai/gpt-oss-20b` | 1500 |
+
+- Fits each request to the token limit by trimming old history first, then retrieved text. Temperature is 0.7, or 0.2 when answering from documents.
+- On a 429, returns `retryAfter`. Summaries wait and retry automatically; normal questions show the wait time.
 - Streams Groq's server-sent events when requested; non-streaming requests still return `{ "reply": "AI response" }`
 - Includes comprehensive error handling
 
@@ -168,13 +187,14 @@ AI-ChatBot/
 
 ### Retrieval Layer (`app/lib/rag.ts`)
 - Chunks extracted document text into overlapping passages
-- Ranks chunks against the user query using token overlap
-- Builds a compact context block that is injected into the chat prompt
-- Documents totalling up to 12,000 characters are sent in full with each question. Summaries of larger documents include chunks up to a 20,000-character budget and are explicitly marked incomplete beyond it; there is no multi-pass whole-document summarization.
-- PDF chunks include page numbers. Retrieval is keyword-based, so paraphrases and complex multilingual queries can miss relevant passages.
+- Ranks chunks by keyword relevance, with light Swedish/English stemming, compound-word matching and a small synonym list
+- Questions that name a page ("page 5", "sida 5", "last page") get that page directly
+- Documents totalling up to 12,000 characters are sent in full. Summaries of documents above 14,000 characters first take notes on up to 12 sections (12,000 characters each), then write the summary. Notes are cached, and the pace follows the free rate limit, so very long documents take minutes.
+- Unrelated questions and small talk send no document text
+- PDF chunks include page numbers. There are no embeddings, so a paraphrase with no shared words or listed synonym can be missed.
 
 ### File Extraction (`app/api/extract/route.ts`)
-- OCR for scanned PDF pages and standalone image uploads using Tesseract.js with English and Swedish language data. The first run may download language data and can be slow; OCR quality depends on scan quality.
+- OCR for scanned PDF pages (including pages where a large scan sits beside only a little selectable text) and standalone image uploads using Tesseract.js with English and Swedish language data. Two workers are reused between requests. The first run may download language data and can be slow; OCR quality depends on scan quality.
 - Plain text handling for `.txt`, `.md`, `.csv`, and `.json` files
 - Returns cleaned text for indexing and retrieval
 
@@ -227,7 +247,7 @@ Set `GROQ_TEXT_MODEL` or `GROQ_VISION_MODEL` to a compatible model listed in the
 
 ### Adjust Response Parameters
 - **temperature** (0.0-1.0): Lower = more focused, Higher = more creative
-- **max_completion_tokens**: Maximum response length (1024 for text, 1000 for vision)
+- **max_completion_tokens**: Maximum response length, set per task in `app/lib/models.ts`
 
 ### Improve RAG
 If you want stronger retrieval quality, you can replace the current keyword-based ranking with embeddings and a vector database, then feed the top matches into the same chat prompt.
