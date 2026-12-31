@@ -19,6 +19,63 @@ const attachments = await loadModule('../app/lib/attachments.ts', { './rag': rag
 const models = await loadModule('../app/lib/models.ts')
 const client = await loadModule('../app/lib/chat-client.ts', { './rag': rag, './attachments': attachments, './models': models })
 const { parseChart } = await loadModule('../app/components/Chart.tsx')
+const { createTypewriter } = await loadModule('../app/lib/typewriter.ts')
+const storage = await loadModule('../app/lib/chat-storage.ts')
+
+test('a reply that arrives at once is revealed in steps, and long replies finish quickly', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  for (const [text, minimumSteps, maximumMs] of [['A short answer of a few words. '.repeat(4), 10, 3000], ['word '.repeat(1600), 50, 10_000]]) {
+    const shown = []
+    const typewriter = createTypewriter({ signal: new AbortController().signal, onText: value => shown.push(value) })
+    typewriter.push(text)
+    let done = false
+    const finished = typewriter.finish().then(() => { done = true })
+    let elapsed = 0
+    for (; shown.at(-1) !== text && elapsed < 60_000; elapsed += 32) context.mock.timers.tick(32)
+    await finished
+    assert.ok(done && shown.at(-1) === text)
+    assert.ok(shown.length >= minimumSteps, `${shown.length} steps`)
+    assert.ok(elapsed <= maximumMs, `${elapsed} ms`)
+  }
+})
+
+test('stopping the typewriter drops pending text and resolves; reduced motion shows text at once', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const controller = new AbortController()
+  const shown = []
+  const typewriter = createTypewriter({ signal: controller.signal, onText: value => shown.push(value) })
+  typewriter.push('one two three four five six seven eight nine ten '.repeat(20))
+  context.mock.timers.tick(100)
+  const finished = typewriter.finish()
+  controller.abort()
+  await finished
+  const count = shown.length
+  context.mock.timers.tick(10_000)
+  typewriter.push('late')
+  typewriter.flush()
+  context.mock.timers.tick(10_000)
+  assert.equal(shown.length, count)
+
+  const instant = []
+  createTypewriter({ signal: new AbortController().signal, instant: true, onText: value => instant.push(value) }).push('x'.repeat(5000))
+  context.mock.timers.tick(1)
+  assert.equal(instant.at(-1).length, 5000)
+})
+
+test('conversations saved by older versions are removed, but not the theme or other data', () => {
+  const items = new Map(Object.entries({ chatHistory: '[]', chatKnowledgeBase: '[]', chatTheme: 'dark', other: '1' }))
+  const deleted = []
+  globalThis.localStorage = { removeItem: key => items.delete(key) }
+  globalThis.indexedDB = { deleteDatabase: name => deleted.push(name) }
+  try {
+    storage.removeStoredConversations()
+    assert.deepEqual([...items.keys()], ['chatTheme', 'other'])
+    assert.deepEqual(deleted, ['ismail-ai-chat'])
+  } finally {
+    delete globalThis.localStorage
+    delete globalThis.indexedDB
+  }
+})
 
 const image = { id: 'i1', name: 'cat.png', dataUrl: 'data:image/png;base64,abc' }
 const cv = { id: 'd1', name: 'CV.pdf', mimeType: 'application/pdf', chunks: ['Alex Winter, developer'] }

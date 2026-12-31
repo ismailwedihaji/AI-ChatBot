@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { buildDocumentPrompt } from '@/app/lib/rag'
+import { creatorReply, DEFAULT_SYSTEM_MESSAGE } from '@/app/lib/identity'
 import {
   chooseModel, DEFAULT_TPM, fitRequest, reasoningOptions,
   type ChatMessageInput, type ChatTask,
@@ -23,8 +24,8 @@ const NOTES_PROMPT = 'Take compact factual notes from one section of a document,
 const SUMMARY_PROMPT = 'You are given notes covering the sections of a document, in order. Write a well-structured summary that covers the beginning, middle and end. Use only the notes and cite page numbers where they are given. Reply in the language of the user\'s request.'
 
 function buildChatPreamble() {
-  const creatorName = process.env.CREATOR_NAME || 'the developer'
-  const system = process.env.CHATBOT_SYSTEM_MESSAGE || 'You are a helpful AI assistant.'
+  const creatorName = process.env.CREATOR_NAME || 'Ismail Mohammed'
+  const system = process.env.CHATBOT_SYSTEM_MESSAGE || DEFAULT_SYSTEM_MESSAGE
   const intro = process.env.CHATBOT_CONTEXT_MESSAGE
   const messages = [{
     role: 'system',
@@ -37,58 +38,6 @@ function buildChatPreamble() {
     messages.push({ role: 'assistant', content: intro.replace(/{NAME}/g, creatorName) })
   }
   return messages
-}
-
-function creatorReply(question: string): string | null {
-  const creatorQuestions = [
-    /who\s+(are\s+you|created\s+you|made\s+(you|this)|developed\s+(you|this)|built\s+(you|this))/i,
-    /what\s+(are\s+you|is\s+this)/i,
-    /your\s+creator/i,
-    /who\s+is\s+ismail/i,
-    /tell\s+me\s+about\s+(yourself|you|ismail)/i,
-    /about\s+ismail/i
-  ]
-  if (!creatorQuestions.some(pattern => pattern.test(question))) return null
-
-  // Get professional info from environment variables
-  const creatorName = process.env.CREATOR_NAME || 'the developer'
-  const creatorAlias = process.env.CREATOR_ALIAS || ''
-  const creatorTitle = process.env.CREATOR_TITLE || 'a developer'
-  const creatorEducation = process.env.CREATOR_EDUCATION || ''
-  const creatorBackground = process.env.CREATOR_BACKGROUND || ''
-  const creatorSkills = process.env.CREATOR_SKILLS || ''
-  const creatorInterests = process.env.CREATOR_INTERESTS || ''
-  const creatorBio = process.env.CREATOR_BIO || ''
-
-  // Get response templates from environment
-  const aboutCreatorTemplate = process.env.CHATBOT_ABOUT_CREATOR_RESPONSE || ''
-  const whoAreYouTemplate = process.env.CHATBOT_WHO_ARE_YOU_RESPONSE || ''
-  const fallbackTemplate = process.env.CHATBOT_FALLBACK_MESSAGE || 'I\'m an AI chatbot. Ask me anything!'
-
-  // Check if specifically asking about Ismail
-  const isAboutIsmail = /who\s+is\s+ismail|tell\s+me\s+about\s+ismail|about\s+ismail/i.test(question)
-
-  if (isAboutIsmail && aboutCreatorTemplate) {
-    return aboutCreatorTemplate
-      .replace(/{NAME}/g, creatorName)
-      .replace(/{ALIAS}/g, creatorAlias)
-      .replace(/{TITLE}/g, creatorTitle)
-      .replace(/{EDUCATION}/g, creatorEducation)
-      .replace(/{BACKGROUND}/g, creatorBackground)
-      .replace(/{SKILLS}/g, creatorSkills.split(',').map(s => `• ${s.trim()}`).join('\n'))
-      .replace(/{INTERESTS}/g, creatorInterests.split(',').map(i => `• ${i.trim()}`).join('\n'))
-      .replace(/{BIO}/g, creatorBio)
-      .replace(/\|/g, '\n\n')
-  }
-  if (whoAreYouTemplate) {
-    return whoAreYouTemplate
-      .replace(/{NAME}/g, creatorName)
-      .replace(/{ALIAS}/g, creatorAlias)
-      .replace(/{TITLE}/g, creatorTitle)
-      .replace(/{EDUCATION}/g, creatorEducation)
-      .replace(/\|/g, '\n')
-  }
-  return fallbackTemplate.replace(/{NAME}/g, creatorName)
 }
 
 function badRequest(error: string, status = 400) {

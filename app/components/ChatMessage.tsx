@@ -26,7 +26,7 @@ function ChatMessage({ message, streaming, disabled, isLastReply, onRegenerate, 
   })
 
   return (
-    <article className={`group flex ${isUser ? 'justify-end' : 'justify-start'}`}>
+    <article data-message-id={message.id} className={`group flex ${isUser ? 'justify-end' : 'justify-start'}`}>
       <div className={`min-w-0 ${isUser && draft === null ? 'max-w-[85%] sm:max-w-[72%]' : 'w-full'}`}>
         {message.attachments && message.attachments.length > 0 && (
           <div className="mb-2 flex flex-wrap justify-end gap-2">

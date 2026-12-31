@@ -1,20 +1,26 @@
 'use client'
 
-import { useState, useRef, useEffect, useCallback } from 'react'
+import { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react'
 import ChatMessage from '@/app/components/ChatMessage'
 import LoadingDots from '@/app/components/LoadingDots'
+import Welcome, { type Suggestion } from '@/app/components/Welcome'
 import { isImage, MAX_VISION_IMAGES, prepareAttachment, type ImageAttachment } from '@/app/lib/attachments'
 import { createId, planReply, postChat, readReply, takeNotes, withRateLimit, type Message } from '@/app/lib/chat-client'
 import type { KnowledgeDocument } from '@/app/lib/rag'
-import { loadConversation, saveConversation } from '@/app/lib/chat-storage'
+import { removeStoredConversations } from '@/app/lib/chat-storage'
+import { createTypewriter } from '@/app/lib/typewriter'
 
 type Theme = 'light' | 'dark'
 
-const CHAT_HISTORY_STORAGE_KEY = 'chatHistory'
 const CHAT_THEME_STORAGE_KEY = 'chatTheme'
-const CHAT_KNOWLEDGE_STORAGE_KEY = 'chatKnowledgeBase'
 const MODEL_PROVIDER = process.env.NEXT_PUBLIC_MODEL_PROVIDER || 'Groq AI'
-const MODEL_NAME = process.env.NEXT_PUBLIC_MODEL_NAME || 'openai/gpt-oss-20b'
+const DOCUMENT_FILES = '.pdf,.txt,.md,.csv,.json,application/pdf,text/*'
+const IMAGE_FILES = '.png,.jpg,.jpeg,.webp,image/*'
+const ACCEPTED_FILES = `${DOCUMENT_FILES},${IMAGE_FILES}`
+
+const prefersReducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+const isAtBottom = (element: HTMLElement) => element.scrollHeight - element.scrollTop - element.clientHeight < 40
 
 export default function Home() {
   const [messages, setMessages] = useState<Message[]>([])
@@ -24,8 +30,6 @@ export default function Home() {
   const [knowledgeDocuments, setKnowledgeDocuments] = useState<KnowledgeDocument[]>([])
   const [pendingImages, setPendingImages] = useState<ImageAttachment[]>([])
   const [pendingDocumentIds, setPendingDocumentIds] = useState<string[]>([])
-  const [hydrated, setHydrated] = useState(false)
-  const [restoring, setRestoring] = useState(true)
   const [viewportHeight, setViewportHeight] = useState<number>()
   const [isIndexingDocuments, setIsIndexingDocuments] = useState(false)
   const [isDraggingFiles, setIsDraggingFiles] = useState(false)
@@ -34,7 +38,14 @@ export default function Home() {
   const [atBottom, setAtBottom] = useState(true)
   const scrollRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
-  const stickRef = useRef(true)
+  const spacerRef = useRef<HTMLDivElement>(null)
+  // The reply is only followed after the reader goes to the bottom themselves.
+  const followRef = useRef(false)
+  const userScrollRef = useRef(false)
+  const lastTopRef = useRef(0)
+  const touchRef = useRef(0)
+  const anchorRef = useRef<string>()
+  const pendingScrollRef = useRef(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const uploadRef = useRef<AbortController | null>(null)
@@ -52,47 +63,12 @@ export default function Home() {
     return () => viewport.removeEventListener('resize', update)
   }, [])
 
+  // A refresh starts a new chat. Delete anything older versions saved.
   useEffect(() => {
-    const load = async () => {
-      try {
-        const saved = await loadConversation<{
-          messages: Message[]
-          documents: KnowledgeDocument[]
-          pendingImages?: ImageAttachment[]
-          pendingDocumentIds?: string[]
-        }>()
-        const legacyMessages = localStorage.getItem(CHAT_HISTORY_STORAGE_KEY)
-        const legacyDocuments = localStorage.getItem(CHAT_KNOWLEDGE_STORAGE_KEY)
-        const restoredMessages: Message[] = saved?.messages ?? (legacyMessages ? JSON.parse(legacyMessages) : [])
-        const restoredDocuments: KnowledgeDocument[] = saved?.documents ?? (legacyDocuments ? JSON.parse(legacyDocuments) : [])
-        setMessages(restoredMessages.map(message => ({ ...message, timestamp: new Date(message.timestamp) })))
-        setKnowledgeDocuments(restoredDocuments.filter(document => !document.mimeType?.startsWith('image/')))
-        setPendingImages(saved?.pendingImages ?? [])
-        setPendingDocumentIds(saved?.pendingDocumentIds ?? [])
-        setHydrated(true)
-      } catch (error) {
-        console.error('Error loading conversation:', error)
-        setRagNotice('Could not load or save chat history in this browser session.')
-      } finally {
-        setRestoring(false)
-      }
-    }
-    void load()
+    removeStoredConversations()
     const savedTheme = localStorage.getItem(CHAT_THEME_STORAGE_KEY)
     if (savedTheme === 'light' || savedTheme === 'dark') setTheme(savedTheme)
   }, [])
-
-  useEffect(() => {
-    // Streaming updates are not written, but a sent message is saved at once.
-    if (!hydrated || (isLoading && messages[messages.length - 1]?.role !== 'user')) return
-    void saveConversation({ messages, documents: knowledgeDocuments, pendingImages, pendingDocumentIds }).then(() => {
-      localStorage.removeItem(CHAT_HISTORY_STORAGE_KEY)
-      localStorage.removeItem(CHAT_KNOWLEDGE_STORAGE_KEY)
-    }).catch(error => {
-      console.error('Error saving conversation:', error)
-      setRagNotice('Could not save chat history. Changes may be lost on refresh.')
-    })
-  }, [messages, knowledgeDocuments, pendingImages, pendingDocumentIds, hydrated, isLoading])
 
   // Auto-resize textarea based on content
   const adjustTextareaHeight = () => {
@@ -107,31 +83,86 @@ export default function Home() {
     adjustTextareaHeight()
   }, [input])
 
+  /**
+   * Reserves room below the latest question so it can sit at the top of the
+   * view, and returns the scroll position that puts it there.
+   */
+  const layoutTurn = useCallback(() => {
+    const element = scrollRef.current
+    const spacer = spacerRef.current
+    if (!element || !spacer) return
+    const question = anchorRef.current && element.querySelector(`[data-message-id="${anchorRef.current}"]`)
+    if (!question) {
+      spacer.style.height = '0px'
+      return
+    }
+    const origin = element.getBoundingClientRect().top - element.scrollTop
+    const box = question.getBoundingClientRect()
+    // A very long question is scrolled far enough to show the start of the reply.
+    const target = Math.max(0, box.top - origin - 16, box.bottom - origin - element.clientHeight * 0.4)
+    const used = spacer.getBoundingClientRect().top - origin
+    spacer.style.height = `${Math.max(0, target + element.clientHeight - used - 16)}px`
+    return target
+  }, [])
+
   const scrollToBottom = useCallback(() => {
-    stickRef.current = true
+    followRef.current = true
     setAtBottom(true)
     const element = scrollRef.current
     if (element) element.scrollTop = element.scrollHeight
   }, [])
 
-  // Follow new content only while the reader is already at the bottom.
   useEffect(() => {
     const element = scrollRef.current
     const content = contentRef.current
     if (!element || !content) return
     const observer = new ResizeObserver(() => {
-      if (stickRef.current) element.scrollTop = element.scrollHeight
+      layoutTurn()
+      if (followRef.current) element.scrollTop = element.scrollHeight
+      setAtBottom(isAtBottom(element))
     })
     observer.observe(element)
     observer.observe(content)
     return () => observer.disconnect()
-  }, [])
+  }, [layoutTurn])
+
+  // After sending, bring the question to the top once it has been rendered.
+  useLayoutEffect(() => {
+    const top = layoutTurn()
+    if (!pendingScrollRef.current || top === undefined) return
+    pendingScrollRef.current = false
+    scrollRef.current?.scrollTo({ top, behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
+  }, [messages, layoutTurn])
 
   const handleScroll = () => {
     const element = scrollRef.current
     if (!element) return
-    stickRef.current = element.scrollHeight - element.scrollTop - element.clientHeight < 40
-    setAtBottom(stickRef.current)
+    const bottom = isAtBottom(element)
+    const top = element.scrollTop
+    // New text can land between the reader's scroll and this event, so resuming allows more slack.
+    const nearBottom = element.scrollHeight - top - element.clientHeight < 160
+    if (!bottom && top < lastTopRef.current) followRef.current = false
+    else if (nearBottom && userScrollRef.current && top > lastTopRef.current) followRef.current = true
+    lastTopRef.current = top
+    setAtBottom(bottom || followRef.current)
+  }
+
+  // Scrolling up stops following at once, before the next piece of text arrives.
+  const scrollHandlers = {
+    onScroll: handleScroll,
+    onWheel: (event: React.WheelEvent) => {
+      userScrollRef.current = true
+      if (event.deltaY < 0) followRef.current = false
+    },
+    onTouchStart: (event: React.TouchEvent) => {
+      userScrollRef.current = true
+      touchRef.current = event.touches[0].clientY
+    },
+    onTouchMove: (event: React.TouchEvent) => {
+      if (event.touches[0].clientY > touchRef.current + 2) followRef.current = false
+    },
+    onPointerDown: () => { userScrollRef.current = true },
+    onKeyDown: () => { userScrollRef.current = true },
   }
 
   const respond = async (history: Message[], userMessage: Message) => {
@@ -139,30 +170,28 @@ export default function Home() {
     const { signal } = controller
     requestRef.current = controller
     const assistantId = createId()
-    let text = ''
-    let frame = 0
-    const showReply = () => {
-      cancelAnimationFrame(frame)
-      frame = 0
-      // A cleared chat must stay empty.
-      if (!text || requestRef.current !== controller) return
-      const reply: Message = { id: assistantId, role: 'assistant', content: text, timestamp: new Date() }
-      setMessages(previous => previous.some(message => message.id === assistantId)
-        ? previous.map(message => message.id === assistantId ? { ...message, content: text } : message)
-        : [...previous, reply])
-    }
-    const append = (delta: string) => {
-      text += delta
-      setStatus(null)
-      // At most one render per frame, however fast the text arrives.
-      if (!frame) frame = requestAnimationFrame(showReply)
-    }
+    const typewriter = createTypewriter({
+      signal,
+      instant: prefersReducedMotion(),
+      onText: content => {
+        // A cleared chat must stay empty.
+        if (requestRef.current !== controller) return
+        setStatus(null)
+        const reply: Message = { id: assistantId, role: 'assistant', content, timestamp: new Date() }
+        setMessages(previous => previous.some(message => message.id === assistantId)
+          ? previous.map(message => message.id === assistantId ? { ...message, content } : message)
+          : [...previous, reply])
+      },
+    })
 
+    followRef.current = false
+    userScrollRef.current = false
+    anchorRef.current = userMessage.id
+    pendingScrollRef.current = true
     setMessages([...history, userMessage])
     setIsLoading(true)
     setStatus('Thinking…')
     setRagNotice(null)
-    scrollToBottom()
 
     try {
       // Let the message appear before searching large documents.
@@ -198,14 +227,15 @@ export default function Home() {
         : await request()
 
       const notes = [retrieval.notice, response.headers.get('x-context-trimmed') ? 'Only part of the text fit in this request.' : undefined]
-      const { truncated } = await readReply(response, append)
+      const { truncated } = await readReply(response, typewriter.push)
+      await typewriter.finish()
+      if (requestRef.current !== controller || signal.aborted) return
       if (truncated) notes.push('The answer reached the length limit. Write "continue" for the rest.')
-      showReply()
       setRagNotice(notes.filter(Boolean).join(' ') || null)
     } catch (error) {
-      // Stopping keeps whatever has arrived.
-      showReply()
+      // Stopping keeps what has been shown.
       if (signal.aborted || requestRef.current !== controller) return
+      typewriter.flush()
       console.error('Error sending message:', error)
       setMessages(previous => [...previous, {
         id: createId(),
@@ -224,7 +254,7 @@ export default function Home() {
   }
 
   const sendMessage = () => {
-    if ((!input.trim() && pendingImages.length === 0 && pendingDocumentIds.length === 0) || isLoading || uploadRef.current || restoring) return
+    if ((!input.trim() && pendingImages.length === 0 && pendingDocumentIds.length === 0) || isLoading || uploadRef.current) return
 
     const userMessage: Message = {
       id: createId(),
@@ -248,7 +278,7 @@ export default function Home() {
   /** Answers a user message again, replacing everything after it. */
   const resend = (index: number, content?: string) => {
     const original = messages[index]
-    if (!original || isLoading || restoring) return
+    if (!original || isLoading) return
     void respond(messages.slice(0, index), content === undefined ? original : { ...original, content })
   }
 
@@ -272,6 +302,10 @@ export default function Home() {
     requestRef.current?.abort()
     requestRef.current = null
     uploadRef.current?.abort()
+    anchorRef.current = undefined
+    followRef.current = false
+    setAtBottom(true)
+    setInput('')
     setIsLoading(false)
     setStatus(null)
     setMessages([])
@@ -287,8 +321,18 @@ export default function Home() {
     localStorage.setItem(CHAT_THEME_STORAGE_KEY, nextTheme)
   }
 
-  const openFilePicker = () => {
-    fileInputRef.current?.click()
+  const openFilePicker = (accept = ACCEPTED_FILES) => {
+    const picker = fileInputRef.current
+    if (!picker) return
+    picker.accept = accept
+    picker.click()
+  }
+
+  const selectSuggestion = (suggestion: Suggestion) => {
+    if (suggestion === 'document') return openFilePicker(DOCUMENT_FILES)
+    if (suggestion === 'image') return openFilePicker(IMAGE_FILES)
+    if (suggestion === 'code') setInput(current => current || 'Help me write code: ')
+    textareaRef.current?.focus()
   }
 
   const removeKnowledgeDocument = (documentId: string) => {
@@ -331,6 +375,8 @@ export default function Home() {
         }
 
         const progress = (status: string) => {
+          // A cancelled or cleared upload must not report anything afterwards.
+          if (signal.aborted) return
           clearTimeout(timer)
           timer = setTimeout(() => controller.abort(new Error(`${file.name} timed out. Please try again.`)), 120_000)
           setRagNotice(`${status} · ${file.name}`)
@@ -505,7 +551,7 @@ export default function Home() {
         <input
           ref={fileInputRef}
           type="file"
-          accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.md,.csv,.json,image/*,application/pdf,text/*"
+          accept={ACCEPTED_FILES}
           multiple
           className="hidden"
           onChange={handleFileSelection}
@@ -513,12 +559,14 @@ export default function Home() {
 
         {/* Messages Container */}
         <div className="relative flex min-h-0 flex-1 flex-col">
-          <div ref={scrollRef} onScroll={handleScroll} className={`flex-1 min-h-0 overflow-y-auto p-4 sm:px-8 ${themeStyles.message}`}>
+          <div
+            ref={scrollRef}
+            {...scrollHandlers}
+            className={`flex-1 min-h-0 overflow-y-auto p-4 sm:px-8 [overflow-anchor:none] ${themeStyles.message}`}
+          >
             <div ref={contentRef} className={messages.length === 0 ? 'h-full' : 'space-y-6'}>
               {messages.length === 0 ? (
-                <div className="h-full flex items-center justify-center px-4">
-                  <h2 className="text-xl sm:text-3xl font-semibold text-center">How can I help you?</h2>
-                </div>
+                <Welcome disabled={isIndexingDocuments} onSelect={selectSuggestion} />
               ) : (
                 <>
                   {messages.map((message, index) => (
@@ -526,7 +574,7 @@ export default function Home() {
                       key={message.id}
                       message={message}
                       streaming={isLoading && index === messages.length - 1 && message.role === 'assistant'}
-                      disabled={isLoading || restoring}
+                      disabled={isLoading}
                       isLastReply={message.role === 'assistant' && index === messages.length - 1}
                       onRegenerate={regenerate}
                       onEdit={editMessage}
@@ -536,6 +584,7 @@ export default function Home() {
                 </>
               )}
             </div>
+            <div ref={spacerRef} aria-hidden="true" />
           </div>
           {!atBottom && messages.length > 0 && (
             <button
@@ -596,7 +645,7 @@ export default function Home() {
             <div className="flex items-end gap-1.5 p-2 sm:gap-2 sm:p-2.5">
               <button
                 type="button"
-                onClick={openFilePicker}
+                onClick={() => openFilePicker()}
                 disabled={isIndexingDocuments || isLoading}
                 className="flex h-10 w-10 flex-none items-center justify-center rounded-full text-black disabled:opacity-60 dark:text-white"
                 title="Add photos and files"
@@ -625,11 +674,11 @@ export default function Home() {
                 rows={1}
               />
 
-              <span className="hidden sm:block self-center text-xs text-neutral-500" title={`${MODEL_PROVIDER} · ${MODEL_NAME}`}>{MODEL_PROVIDER}</span>
+              <span className="hidden sm:block self-center text-xs text-neutral-500">{MODEL_PROVIDER}</span>
               <button
                 type="button"
                 onClick={isLoading ? () => requestRef.current?.abort() : sendMessage}
-                disabled={!isLoading && ((!input.trim() && pendingImages.length === 0 && pendingDocumentIds.length === 0) || isIndexingDocuments || restoring)}
+                disabled={!isLoading && ((!input.trim() && pendingImages.length === 0 && pendingDocumentIds.length === 0) || isIndexingDocuments)}
                 className="flex h-10 w-10 flex-none items-center justify-center rounded-full bg-black text-white disabled:opacity-30 dark:bg-white dark:text-black"
                 aria-label={isLoading ? 'Stop generating' : 'Send message'}
               >

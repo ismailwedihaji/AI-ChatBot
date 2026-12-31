@@ -43,6 +43,20 @@ body {
   padding: 0.4em 0;
 }
 
+@keyframes float {
+  50% { transform: translateY(-8px); }
+}
+
+.float {
+  animation: float 3s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .float {
+    animation: none;
+  }
+}
+
 /* Dark native scrollbars and controls in dark mode. */
 .dark {
   color-scheme: dark;

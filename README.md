@@ -11,14 +11,14 @@ Try out the chatbot live at: [https://ai-chat-bot-eight-alpha.vercel.app/](https
 - 💬 **Real-time chat interface** with user and AI messages
 - 🎨 **Light and dark themes** with a simple responsive layout
 - 📱 **Responsive design** that works on mobile and desktop
-- 💾 **Persistent chat history and attachments** stored in the browser's IndexedDB
+- 🔒 **No stored history**: the conversation is kept in memory only and ends on refresh
 - 📚 **Lightweight RAG-style retrieval** for PDFs and text files
 - 🖼️ **Multimodal support** with vision-ready image attachments
 - ⚡ **Lightning-fast responses** powered by Groq's optimized inference
 - 🌙 **Dark and light mode support**
 - ⏹️ **Streaming responses** with a stop button
 - ⌨️ **Keyboard shortcuts** (Enter to send, Shift+Enter for new line)
-- 🔄 **Auto-scroll** to latest messages
+- 🔄 **Controlled scrolling** keeps your question in view; scroll to the bottom to follow the reply
 - 🎯 **Error handling** with user-friendly messages
 - 📝 **Markdown support** for AI responses
 
@@ -38,7 +38,6 @@ GROQ_API_KEY=your_groq_api_key_here
 GROQ_TEXT_MODEL=openai/gpt-oss-20b
 GROQ_VISION_MODEL=qwen/qwen3.8-27b
 NEXT_PUBLIC_MODEL_PROVIDER=Groq AI
-NEXT_PUBLIC_MODEL_NAME=openai/gpt-oss-20b
 # Optional
 GROQ_COMPLEX_MODEL=openai/gpt-oss-120b
 GROQ_TPM_LIMIT=8000
@@ -46,7 +45,8 @@ GROQ_TPM_LIMIT=8000
 
 - `GROQ_TEXT_MODEL`, `GROQ_COMPLEX_MODEL` and `GROQ_VISION_MODEL` are used by the backend for simple, complex and image requests. All three have defaults.
 - `GROQ_TPM_LIMIT` is your plan's tokens-per-minute limit per model. It sizes requests until Groq reports the real limit.
-- `NEXT_PUBLIC_MODEL_PROVIDER` is displayed beside the composer, with `NEXT_PUBLIC_MODEL_NAME` in its tooltip. These do not select the backend model; use the server-side model variables.
+- `NEXT_PUBLIC_MODEL_PROVIDER` is displayed beside the composer. It does not select the backend model; use the server-side model variables.
+- Creator details and predefined identity replies have built-in defaults in `app/lib/identity.ts`. `CREATOR_*`, `CHATBOT_SYSTEM_MESSAGE`, `CHATBOT_CONTEXT_MESSAGE`, `CHATBOT_WHO_ARE_YOU_RESPONSE` and `CHATBOT_ABOUT_CREATOR_RESPONSE` override them (English only; `|` starts a new line).
 
 ### Getting a Groq API Key
 
@@ -155,12 +155,13 @@ AI-ChatBot/
 - Built with React functional components and hooks
 - Uses `useState` to manage chat messages and loading state
 - Reads PDFs and text files in the browser. PDFs use a bundled PDF.js worker and show progress. Pages without selectable text are rendered and sent to the app's OCR endpoint.
-- Sends up to three images to the vision model. An earlier image is sent again only when the question is about it. Images are resized in the browser and saved with the conversation in IndexedDB.
+- Sends up to three images to the vision model. An earlier image is sent again only when the question is about it. Images are resized in the browser.
 - Builds a retrieval context from indexed documents with chunking and relevance ranking
 - Sends POST requests to `/api/chat` with the last 10 messages and the retrieved context (`app/lib/chat-client.ts`)
 - Re-uploading the same file reuses its extracted text (matched by SHA-256, in secure contexts)
 - Copy, Regenerate and Edit actions; stopping keeps the partial reply
-- Stores messages, images and indexed documents in IndexedDB; clearing the chat clears the conversation's document context too. Legacy localStorage history is imported.
+- Keeps messages, images and indexed documents in memory only, so refreshing or reopening starts an empty chat. Conversation data stored by older versions is deleted on load; only the theme is saved.
+- Reveals replies through a small adaptive typing buffer (`app/lib/typewriter.ts`), shown instantly when reduced motion is requested
 - Renders tables, highlighted code, math (KaTeX) and simple bar/line charts in replies. Images in replies are not loaded.
 
 ### Backend (`app/api/chat/route.ts`)
@@ -183,7 +184,7 @@ AI-ChatBot/
 - Includes comprehensive error handling
 
 ### UI model indicator
-- The composer reads `NEXT_PUBLIC_MODEL_PROVIDER` and `NEXT_PUBLIC_MODEL_NAME`; backend model selection is controlled by the server-side environment variables.
+- The composer reads `NEXT_PUBLIC_MODEL_PROVIDER`; backend model selection is controlled by the server-side environment variables.
 
 ### Retrieval Layer (`app/lib/rag.ts`)
 - Chunks extracted document text into overlapping passages
@@ -209,7 +210,7 @@ AI-ChatBot/
 4. Type a message like: **"Summarize this document"** or **"What does the screenshot say?"**
 5. Press **Enter** or click **Send**
 6. The AI will process your message and respond with markdown-formatted text
-7. Chat history is automatically saved in your browser
+7. Refreshing the page starts a new, empty chat
 
 ## 🛠️ Available Scripts
 

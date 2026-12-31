@@ -16,8 +16,43 @@ async function loadModule(path, resolve = require) {
 
 const rag = await loadModule('../app/lib/rag.ts')
 const models = await loadModule('../app/lib/models.ts')
+const identity = await loadModule('../app/lib/identity.ts')
 const { POST } = await loadModule('../app/api/chat/route.ts', name =>
-  name === '@/app/lib/rag' ? rag : name === '@/app/lib/models' ? models : require(name))
+  name === '@/app/lib/rag' ? rag : name === '@/app/lib/models' ? models : name === '@/app/lib/identity' ? identity : require(name))
+
+const IDENTITY_VARIABLES = /^(CREATOR_|CHATBOT_)/
+for (const name of Object.keys(process.env)) if (IDENTITY_VARIABLES.test(name)) delete process.env[name]
+
+test('only real identity questions get a predefined reply, in the question language', () => {
+  for (const question of [
+    'What is this error in React?', 'What is this?', 'What is this document?', 'What are you able to do with PDFs?',
+    'Tell me about your favorite animal.', 'Who are you going to vote for?', 'Hi, what is this error?',
+    'Tell me about Ismail\'s thesis method in detail', 'Vad är det här felet?', 'Who created React?',
+  ]) assert.equal(identity.creatorReply(question), null, question)
+
+  assert.equal(identity.creatorReply('Who are you?'), 'Hi! 👋 I\'m Ismail_AI, an AI assistant created by Ismail Mohammed. I can help you answer questions, explain complex topics, write code, and analyze images and documents. How can I help you today?')
+  assert.match(identity.creatorReply('Who created you?'), /created by Ismail Mohammed/)
+  assert.match(identity.creatorReply('Vem är du?'), /Jag är Ismail_AI/)
+  assert.match(identity.creatorReply('Vem skapade dig?'), /skapad av Ismail Mohammed/)
+  assert.match(identity.creatorReply('Vem är Ismail?'), /Utbildning/)
+  assert.equal(identity.creatorReply('Hello'), 'Hello! 👋 How can I help you today?')
+  assert.equal(identity.creatorReply('hej!'), 'Hej! 👋 Hur kan jag hjälpa dig idag?')
+
+  const about = identity.creatorReply('Who is Ismail?')
+  for (const fact of [/AI & Software Engineer \| M\.Sc\. in Computer Science/, /2024–2026/, /2021–2024/, /Länsförsäkringar through Nexer/, /CodeBERT/]) assert.match(about, fact)
+  assert.doesNotMatch(about, /pursuing|currently|student|Llama|Meta AI|[{}]/i)
+})
+
+test('a configured reply keeps a title containing "|" on one line', () => {
+  process.env.CHATBOT_ABOUT_CREATOR_RESPONSE = '{NAME} — {TITLE}|{EDUCATION}'
+  process.env.CREATOR_EDUCATION = 'M.Sc.|B.Sc.'
+  try {
+    assert.equal(identity.creatorReply('Who is Ismail?'), 'Ismail Mohammed — AI & Software Engineer | M.Sc. in Computer Science\n\nM.Sc.\nB.Sc.')
+  } finally {
+    delete process.env.CHATBOT_ABOUT_CREATOR_RESPONSE
+    delete process.env.CREATOR_EDUCATION
+  }
+})
 
 test('streams provider events and forwards cancellation and image history', async () => {
   const originalFetch = globalThis.fetch
@@ -58,7 +93,7 @@ test('streams provider events and forwards cancellation and image history', asyn
     const textRequest = new Request('http://localhost/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ stream: true, messages: [{ role: 'user', content: 'Hello' }] }),
+      body: JSON.stringify({ stream: true, messages: [{ role: 'user', content: 'What is this error in React?' }] }),
     })
     assert.equal((await POST(textRequest)).status, 200)
     assert.equal(upstream.body.max_completion_tokens, 1500)
