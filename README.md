@@ -1,6 +1,6 @@
 # 🤖 AI Chatbot - Next.js + Groq API
 
-A modern, full-stack, multimodal AI chatbot built with **Next.js 14 (App Router)** and **Tailwind CSS**, powered by **Groq's lightning-fast AI API** using the **llama-3.1-8b-instant** model. The app also includes a lightweight **retrieval-augmented generation (RAG)** workflow for uploaded documents and images.
+A full-stack multimodal chatbot built with **Next.js 14 (App Router)** and **Tailwind CSS**, powered by the **Groq API**. It includes lightweight document retrieval and direct image input.
 
 ## 🚀 Live Demo
 
@@ -9,15 +9,16 @@ Try out the chatbot live at: [https://ai-chat-bot-eight-alpha.vercel.app/](https
 ## ✨ Features
 
 - 💬 **Real-time chat interface** with user and AI messages
-- 🎨 **Beautiful UI** with gradient backgrounds and smooth animations
+- 🎨 **Light and dark themes** with a simple responsive layout
 - 📱 **Responsive design** that works on mobile and desktop
-- 💾 **Persistent chat history** stored in localStorage
-- 📚 **Lightweight RAG-style retrieval** for uploaded PDFs, text files, and OCR-extracted images
+- 🔒 **No stored history**: the conversation is kept in memory only and ends on refresh
+- 📚 **Lightweight RAG-style retrieval** for PDFs and text files
 - 🖼️ **Multimodal support** with vision-ready image attachments
 - ⚡ **Lightning-fast responses** powered by Groq's optimized inference
-- 🌙 **Dark mode support** with system preference detection
-- ⌨️ **Keyboard shortcuts** (Enter to send, Shift+Enter for new line)
-- 🔄 **Auto-scroll** to latest messages
+- 🌙 **Dark and light mode support**
+- ⏹️ **Streaming responses** with a stop button
+- ⌨️ **Keyboard shortcuts** (Enter to send, Shift+Enter for new line; on phones and tablets, Return adds a new line and the arrow sends)
+- 🔄 **Controlled scrolling** keeps your question in view; scroll to the bottom to follow the reply
 - 🎯 **Error handling** with user-friendly messages
 - 📝 **Markdown support** for AI responses
 
@@ -35,13 +36,17 @@ Add the following to your `.env.local` file:
 ```env
 GROQ_API_KEY=your_groq_api_key_here
 GROQ_TEXT_MODEL=openai/gpt-oss-20b
-GROQ_VISION_MODEL=qwen/qwen3.6-27b
+GROQ_VISION_MODEL=qwen/qwen3.8-27b
 NEXT_PUBLIC_MODEL_PROVIDER=Groq AI
-NEXT_PUBLIC_MODEL_NAME=openai/gpt-oss-20b
+# Optional
+GROQ_COMPLEX_MODEL=openai/gpt-oss-120b
+GROQ_TPM_LIMIT=8000
 ```
 
-- `GROQ_TEXT_MODEL` and `GROQ_VISION_MODEL` are used by the backend for chat and image requests.
-- `NEXT_PUBLIC_MODEL_PROVIDER` and `NEXT_PUBLIC_MODEL_NAME` are displayed in the UI header so the active model/provider is visible in the app.
+- `GROQ_TEXT_MODEL`, `GROQ_COMPLEX_MODEL` and `GROQ_VISION_MODEL` are used by the backend for simple, complex and image requests. All three have defaults.
+- `GROQ_TPM_LIMIT` is your plan's tokens-per-minute limit per model. It sizes requests until Groq reports the real limit.
+- `NEXT_PUBLIC_MODEL_PROVIDER` is displayed beside the composer. It does not select the backend model; use the server-side model variables.
+- Creator details and predefined identity replies have built-in defaults in `app/lib/identity.ts`. `CREATOR_*`, `CHATBOT_SYSTEM_MESSAGE`, `CHATBOT_CONTEXT_MESSAGE`, `CHATBOT_WHO_ARE_YOU_RESPONSE` and `CHATBOT_ABOUT_CREATOR_RESPONSE` override them (English only; `|` starts a new line).
 
 ### Getting a Groq API Key
 
@@ -121,10 +126,15 @@ AI-ChatBot/
 │   │   └── extract/
 │   │       └── route.ts          # OCR and text extraction route
 │   ├── components/
-│   │   ├── ChatMessage.tsx       # Individual message component
-│   │   └── LoadingDots.tsx       # Loading animation component
+│   │   ├── ChatMessage.tsx       # Individual message and its actions
+│   │   ├── Markdown.tsx          # Tables, code, math and links in replies
+│   │   ├── Chart.tsx             # Simple bar and line charts
+│   │   └── LoadingDots.tsx       # Status indicator
 │   ├── globals.css               # Global styles with Tailwind
 │   ├── lib/
+│   │   ├── attachments.ts        # Image resizing, PDF reading and OCR
+│   │   ├── chat-client.ts        # Request planning, streaming and summaries
+│   │   ├── models.ts             # Model choice and token budget
 │   │   └── rag.ts                # Chunking and retrieval helpers
 │   ├── layout.tsx                # Root layout
 │   └── page.tsx                  # Main chat UI page
@@ -144,43 +154,54 @@ AI-ChatBot/
 ### Frontend (`app/page.tsx`)
 - Built with React functional components and hooks
 - Uses `useState` to manage chat messages and loading state
-- Extracts text from uploaded PDFs in the browser and OCR/text from other files through `/api/extract`
+- Reads PDFs and text files in the browser. PDFs use a bundled PDF.js worker and show progress. Pages without selectable text are rendered and sent to the app's OCR endpoint.
+- Sends up to three images to the vision model. An earlier image is sent again only when the question is about it. Images are resized in the browser.
 - Builds a retrieval context from indexed documents with chunking and relevance ranking
-- Sends POST requests to `/api/chat` with user messages and retrieved context
-- Displays messages in a scrollable chat interface
-- Stores chat history in localStorage for persistence
-- Supports markdown rendering for AI responses
+- Sends POST requests to `/api/chat` with the last 10 messages and the retrieved context (`app/lib/chat-client.ts`)
+- Re-uploading the same file reuses its extracted text (matched by SHA-256, in secure contexts)
+- Copy, Regenerate and Edit actions; stopping keeps the partial reply
+- Keeps messages, images and indexed documents in memory only, so refreshing or reopening starts an empty chat. Conversation data stored by older versions is deleted on load; only the theme is saved.
+- Reveals replies through a small adaptive typing buffer (`app/lib/typewriter.ts`), shown instantly when reduced motion is requested
+- Renders tables, highlighted code, math (KaTeX) and simple bar/line charts in replies. Images in replies are not loaded.
 
 ### Backend (`app/api/chat/route.ts`)
 - Next.js API Route Handler
 - Accepts POST requests with chat messages plus optional retrieved context
 - Authenticates with Groq API using the API key from environment variables
 - Forwards requests to Groq API at `https://api.groq.com/openai/v1/chat/completions`
-- Uses model names configured in `GROQ_TEXT_MODEL` and `GROQ_VISION_MODEL`
-- Model configuration: temperature 0.7, max tokens 1024
-- Parses Groq response and returns: `{ "reply": "AI response" }`
+- Picks the model without an extra API call (`app/lib/models.ts`):
+
+  | Request | Default model | Max output tokens |
+  | --- | --- | --- |
+  | Contains images | `qwen/qwen3.8-27b` | 1000 |
+  | Complex question (analysis, comparison, code, long text) or document summary | `openai/gpt-oss-120b` | 2500 |
+  | Notes on one section of a long document | `openai/gpt-oss-20b` | 700 |
+  | Everything else | `openai/gpt-oss-20b` | 1500 |
+
+- Fits each request to the token limit by trimming old history first, then retrieved text. Temperature is 0.7, or 0.2 when answering from documents.
+- On a 429, returns `retryAfter`. Summaries wait and retry automatically; normal questions show the wait time.
+- Streams Groq's server-sent events when requested; non-streaming requests still return `{ "reply": "AI response" }`
 - Includes comprehensive error handling
 
 ### UI model indicator
-- The app header reads `NEXT_PUBLIC_MODEL_PROVIDER` and `NEXT_PUBLIC_MODEL_NAME`
-- This lets the interface show the active provider/model name, such as `Groq AI • openai/gpt-oss-20b`
+- The composer reads `NEXT_PUBLIC_MODEL_PROVIDER`; backend model selection is controlled by the server-side environment variables.
 
 ### Retrieval Layer (`app/lib/rag.ts`)
 - Chunks extracted document text into overlapping passages
-- Ranks chunks against the user query using token overlap
-- Builds a compact context block that is injected into the chat prompt
+- Ranks chunks by keyword relevance, with light Swedish/English stemming, compound-word matching and a small synonym list
+- Questions that name a page ("page 5", "sida 5", "last page") get that page directly
+- Documents totalling up to 12,000 characters are sent in full. Summaries of documents above 14,000 characters first take notes on up to 12 sections (12,000 characters each), then write the summary. Notes are cached, and the pace follows the free rate limit, so very long documents take minutes.
+- Unrelated questions and small talk send no document text
+- PDF chunks include page numbers. There are no embeddings, so a paraphrase with no shared words or listed synonym can be missed.
 
 ### File Extraction (`app/api/extract/route.ts`)
-- OCR for image uploads using Tesseract.js
+- OCR for scanned PDF pages (including pages where a large scan sits beside only a little selectable text) and standalone image uploads using Tesseract.js with English and Swedish language data. Two workers are reused between requests. The first run may download language data and can be slow; OCR quality depends on scan quality.
 - Plain text handling for `.txt`, `.md`, `.csv`, and `.json` files
 - Returns cleaned text for indexing and retrieval
 
 ### Styling
 - Tailwind CSS for modern, responsive design
-- Custom gradient backgrounds (blue to purple)
-- Smooth animations and transitions
-- Dark mode support with system preference detection
-- Custom scrollbar styling
+- Neutral light and dark themes
 
 ## 🎯 Usage Example
 
@@ -189,7 +210,7 @@ AI-ChatBot/
 4. Type a message like: **"Summarize this document"** or **"What does the screenshot say?"**
 5. Press **Enter** or click **Send**
 6. The AI will process your message and respond with markdown-formatted text
-7. Chat history is automatically saved in your browser
+7. Refreshing the page starts a new, empty chat
 
 ## 🛠️ Available Scripts
 
@@ -197,6 +218,7 @@ AI-ChatBot/
 - `npm run build` - Build for production
 - `npm start` - Start production server
 - `npm run lint` - Run ESLint
+- `npm test` - Run retrieval tests
 
 ## 🐛 Troubleshooting
 
@@ -208,6 +230,7 @@ AI-ChatBot/
 ### "Groq API error" messages
 - Verify your API key is valid at [console.groq.com](https://console.groq.com)
 - Check if you've exceeded your API rate limit (free tier has limits)
+- For a 429 error, wait for the displayed retry time and check your [Groq limits](https://console.groq.com/settings/limits). Image follow-ups resend recent images and consume additional tokens. If a request itself exceeds the limit, use fewer images or a shorter conversation or document.
 - Ensure you have an active internet connection
 
 ### Network/Connection errors
@@ -221,35 +244,11 @@ AI-ChatBot/
 ## 🎨 Customization
 
 ### Change the AI Model
-Edit `app/api/chat/route.ts` and update the model name. Available Groq models include:
-- `llama-3.1-8b-instant` (current - very fast)
-- `llama-3.1-70b-versatile` (more powerful)
-- `mixtral-8x7b-32768` (large context window)
-- `gemma2-9b-it` (Google's Gemma model)
-
-```typescript
-body: JSON.stringify({
-  model: 'llama-3.1-70b-versatile', // Change this to any Groq model
-  messages: [
-    {
-      role: 'user',
-      content: message
-    }
-  ],
-  temperature: 0.7,
-  max_tokens: 1024,
-}),
-```
+Set `GROQ_TEXT_MODEL` or `GROQ_VISION_MODEL` to a compatible model listed in the [Groq documentation](https://console.groq.com/docs/models).
 
 ### Adjust Response Parameters
 - **temperature** (0.0-1.0): Lower = more focused, Higher = more creative
-- **max_tokens**: Maximum response length (1024 = ~750 words)
-
-### Modify Colors
-Edit `tailwind.config.js` or update gradient classes in components.
-
-### Add Streaming Responses
-Set `stream: true` in the Groq API request and implement streaming logic to display text word-by-word as it's generated.
+- **max_completion_tokens**: Maximum response length, set per task in `app/lib/models.ts`
 
 ### Improve RAG
 If you want stronger retrieval quality, you can replace the current keyword-based ranking with embeddings and a vector database, then feed the top matches into the same chat prompt.

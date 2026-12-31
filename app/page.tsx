@@ -1,444 +1,434 @@
 'use client'
 
-import { useState, useRef, useEffect } from 'react'
+import { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react'
 import ChatMessage from '@/app/components/ChatMessage'
 import LoadingDots from '@/app/components/LoadingDots'
-import { buildRagContext, chunkText, type KnowledgeDocument } from '@/app/lib/rag'
+import Welcome, { type Suggestion } from '@/app/components/Welcome'
+import { isImage, MAX_VISION_IMAGES, prepareAttachment, type ImageAttachment } from '@/app/lib/attachments'
+import { createId, planReply, postChat, readReply, takeNotes, withRateLimit, type Message } from '@/app/lib/chat-client'
+import type { KnowledgeDocument } from '@/app/lib/rag'
+import { removeStoredConversations } from '@/app/lib/chat-storage'
+import { createTypewriter } from '@/app/lib/typewriter'
+import { watchViewport } from '@/app/lib/viewport'
 
-type Message = {
-  id: string
-  role: 'user' | 'assistant'
-  content: string
-  timestamp: Date
-  attachments?: ImageAttachment[]
-}
+type Theme = 'light' | 'dark'
 
-type Theme = 'light' | 'dark' | 'gradient'
-
-type ImageAttachment = {
-  id: string
-  name: string
-  dataUrl: string
-}
-
-const CHAT_HISTORY_STORAGE_KEY = 'chatHistory'
 const CHAT_THEME_STORAGE_KEY = 'chatTheme'
-const CHAT_KNOWLEDGE_STORAGE_KEY = 'chatKnowledgeBase'
-const MAX_VISION_IMAGES = 3
-const MAX_VISION_IMAGE_BYTES = 2_500_000
-const MAX_VISION_PAYLOAD_CHARACTERS = 3_800_000
 const MODEL_PROVIDER = process.env.NEXT_PUBLIC_MODEL_PROVIDER || 'Groq AI'
-const MODEL_NAME = process.env.NEXT_PUBLIC_MODEL_NAME || 'openai/gpt-oss-20b'
+const DOCUMENT_FILES = '.pdf,.txt,.md,.csv,.json,application/pdf,text/*'
+const IMAGE_FILES = '.png,.jpg,.jpeg,.webp,image/*'
+const ACCEPTED_FILES = `${DOCUMENT_FILES},${IMAGE_FILES}`
 
-function readBlobAsDataUrl(blob: Blob) {
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result))
-    reader.onerror = () => reject(new Error('Failed to read the selected image'))
-    reader.readAsDataURL(blob)
-  })
-}
+const prefersReducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches
 
-async function prepareImageAttachment(file: File, id: string): Promise<ImageAttachment> {
-  const canUseOriginal =
-    file.size <= MAX_VISION_IMAGE_BYTES &&
-    ['image/jpeg', 'image/png'].includes(file.type)
-
-  if (canUseOriginal) {
-    return { id, name: file.name, dataUrl: await readBlobAsDataUrl(file) }
-  }
-
-  const bitmap = await createImageBitmap(file)
-  const maxDimension = 1800
-  const scale = Math.min(1, maxDimension / Math.max(bitmap.width, bitmap.height))
-  const canvas = document.createElement('canvas')
-  canvas.width = Math.max(1, Math.round(bitmap.width * scale))
-  canvas.height = Math.max(1, Math.round(bitmap.height * scale))
-  const context = canvas.getContext('2d')
-
-  if (!context) {
-    bitmap.close()
-    throw new Error(`Could not prepare ${file.name} for vision`)
-  }
-
-  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
-  bitmap.close()
-
-  let quality = 0.88
-  let compressedBlob: Blob | null = null
-
-  while (quality >= 0.5) {
-    compressedBlob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, 'image/jpeg', quality)
-    )
-
-    if (compressedBlob && compressedBlob.size <= MAX_VISION_IMAGE_BYTES) {
-      break
-    }
-
-    quality -= 0.1
-  }
-
-  if (!compressedBlob || compressedBlob.size > MAX_VISION_IMAGE_BYTES) {
-    throw new Error(`${file.name} is too large to send to the vision model`)
-  }
-
-  return { id, name: file.name, dataUrl: await readBlobAsDataUrl(compressedBlob) }
-}
-
-async function extractPdfText(file: File) {
-  const pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs')
-  pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.mjs`
-
-  const pdfData = new Uint8Array(await file.arrayBuffer())
-  const loadingTask = pdfjsLib.getDocument({ data: pdfData })
-  const pdf = await loadingTask.promise
-  const extractedPages: string[] = []
-
-  for (let pageIndex = 1; pageIndex <= pdf.numPages; pageIndex += 1) {
-    const page = await pdf.getPage(pageIndex)
-    const textContent = await page.getTextContent()
-    const pageText = textContent.items
-      .map((item) => ('str' in item ? item.str : ''))
-      .join(' ')
-      .trim()
-
-    if (pageText) {
-      extractedPages.push(pageText)
-    }
-
-    page.cleanup()
-  }
-
-  loadingTask.destroy()
-  return extractedPages.join('\n\n')
-}
+const isAtBottom = (element: HTMLElement) => element.scrollHeight - element.scrollTop - element.clientHeight < 40
 
 export default function Home() {
   const [messages, setMessages] = useState<Message[]>([])
   const [input, setInput] = useState('')
   const [isLoading, setIsLoading] = useState(false)
-  const [theme, setTheme] = useState<Theme>('gradient')
+  const [theme, setTheme] = useState<Theme>('light')
   const [knowledgeDocuments, setKnowledgeDocuments] = useState<KnowledgeDocument[]>([])
   const [pendingImages, setPendingImages] = useState<ImageAttachment[]>([])
+  const [pendingDocumentIds, setPendingDocumentIds] = useState<string[]>([])
   const [isIndexingDocuments, setIsIndexingDocuments] = useState(false)
   const [isDraggingFiles, setIsDraggingFiles] = useState(false)
   const [ragNotice, setRagNotice] = useState<string | null>(null)
-  const messagesEndRef = useRef<HTMLDivElement>(null)
+  const [status, setStatus] = useState<string | null>(null)
+  const [atBottom, setAtBottom] = useState(true)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
+  const spacerRef = useRef<HTMLDivElement>(null)
+  // The reply is only followed after the reader goes to the bottom themselves.
+  const followRef = useRef(false)
+  const userScrollRef = useRef(false)
+  const lastTopRef = useRef(0)
+  const touchRef = useRef(0)
+  const anchorRef = useRef<string>()
+  const pendingScrollRef = useRef(false)
+  // Last size of the conversation area, to notice when the keyboard resizes it.
+  const sizeRef = useRef({ client: 0, scroll: 0 })
+  const mainRef = useRef<HTMLElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const uploadRef = useRef<AbortController | null>(null)
+  const requestRef = useRef<AbortController | null>(null)
   const dragDepthRef = useRef(0)
 
-  // Load chat history from localStorage on mount
-  useEffect(() => {
-    const savedMessages = localStorage.getItem(CHAT_HISTORY_STORAGE_KEY)
-    if (savedMessages) {
-      try {
-        const parsed = JSON.parse(savedMessages)
-        const messagesWithDates = parsed.map((msg: any) => ({
-          ...msg,
-          timestamp: new Date(msg.timestamp)
-        }))
-        setMessages(messagesWithDates)
-      } catch (error) {
-        console.error('Error loading chat history:', error)
-      }
-    }
-
-    // Load theme from localStorage
-    const savedTheme = localStorage.getItem(CHAT_THEME_STORAGE_KEY) as Theme
-    if (savedTheme) {
-      setTheme(savedTheme)
-    }
-
-    const savedKnowledgeBase = localStorage.getItem(CHAT_KNOWLEDGE_STORAGE_KEY)
-    if (savedKnowledgeBase) {
-      try {
-        const parsedKnowledgeBase = JSON.parse(savedKnowledgeBase)
-        if (Array.isArray(parsedKnowledgeBase)) {
-          // Images are message attachments, not persistent text-only documents.
-          setKnowledgeDocuments(
-            parsedKnowledgeBase.filter(
-              (document) => !document?.mimeType?.startsWith('image/')
-            )
-          )
-        }
-      } catch (error) {
-        console.error('Error loading knowledge base:', error)
-      }
-    }
-  }, [])
-
-  // Save chat history to localStorage whenever messages change
-  useEffect(() => {
-    if (messages.length > 0) {
-      // Image data URLs are intentionally not persisted because localStorage is small.
-      const messagesWithoutImages = messages.map(({ attachments, ...message }) => message)
-      localStorage.setItem(CHAT_HISTORY_STORAGE_KEY, JSON.stringify(messagesWithoutImages))
-    }
-  }, [messages])
-
-  useEffect(() => {
-    if (knowledgeDocuments.length > 0) {
-      localStorage.setItem(CHAT_KNOWLEDGE_STORAGE_KEY, JSON.stringify(knowledgeDocuments))
-    } else {
-      localStorage.removeItem(CHAT_KNOWLEDGE_STORAGE_KEY)
-    }
-  }, [knowledgeDocuments])
+  useEffect(() => () => { uploadRef.current?.abort(); requestRef.current?.abort() }, [])
 
   // Auto-resize textarea based on content
-  const adjustTextareaHeight = () => {
-    if (textareaRef.current) {
-      textareaRef.current.style.height = 'auto'
-      textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 200)}px`
+  const adjustTextareaHeight = useCallback(() => {
+    const textarea = textareaRef.current
+    const row = textarea?.parentElement
+    if (!textarea || !row) return
+    const caretAtEnd = textarea.selectionEnd === textarea.value.length
+    const scrolled = textarea.scrollTop
+    // Holding the row's height stops the conversation from jumping while measuring.
+    row.style.minHeight = `${row.offsetHeight}px`
+    textarea.style.height = 'auto'
+    textarea.style.height = `${textarea.scrollHeight}px`
+    row.style.minHeight = ''
+    textarea.scrollTop = caretAtEnd ? textarea.scrollHeight : scrolled
+  }, [])
+
+  // A new width, such as after rotating, wraps the draft differently.
+  useEffect(() => watchViewport(mainRef.current!, adjustTextareaHeight), [adjustTextareaHeight])
+
+  // Matches the page behind the app, so the keyboard animation shows no white flash.
+  useEffect(() => {
+    document.body.style.backgroundColor = theme === 'dark' ? '#000' : '#fff'
+  }, [theme])
+
+  // A refresh starts a new chat. Delete anything older versions saved.
+  useEffect(() => {
+    removeStoredConversations()
+    const savedTheme = localStorage.getItem(CHAT_THEME_STORAGE_KEY)
+    if (savedTheme === 'light' || savedTheme === 'dark') setTheme(savedTheme)
+  }, [])
+
+  useLayoutEffect(adjustTextareaHeight, [input, adjustTextareaHeight])
+
+  /**
+   * Reserves room below the latest question so it can sit at the top of the
+   * view, and returns the scroll position that puts it there.
+   */
+  const layoutTurn = useCallback(() => {
+    const element = scrollRef.current
+    const spacer = spacerRef.current
+    if (!element || !spacer) return
+    const question = anchorRef.current && element.querySelector(`[data-message-id="${anchorRef.current}"]`)
+    if (!question) {
+      spacer.style.height = '0px'
+      return
     }
+    const origin = element.getBoundingClientRect().top - element.scrollTop
+    const box = question.getBoundingClientRect()
+    // A very long question is scrolled far enough to show the start of the reply.
+    const target = Math.max(0, box.top - origin - 16, box.bottom - origin - element.clientHeight * 0.4)
+    const used = spacer.getBoundingClientRect().top - origin
+    spacer.style.height = `${Math.max(0, target + element.clientHeight - used - 16)}px`
+    return target
+  }, [])
+
+  const scrollToBottom = useCallback(() => {
+    followRef.current = true
+    setAtBottom(true)
+    const element = scrollRef.current
+    if (element) element.scrollTop = element.scrollHeight
+  }, [])
+
+  useEffect(() => {
+    const element = scrollRef.current
+    const content = contentRef.current
+    if (!element || !content) return
+    const observer = new ResizeObserver(() => {
+      const last = sizeRef.current
+      const resized = last.client > 0 && element.clientHeight !== last.client
+      // Someone reading the end of a chat keeps seeing it when the keyboard opens.
+      const keepEnd = resized && last.scroll - element.scrollTop - last.client < 40 && element.querySelector('article')
+      layoutTurn()
+      if (followRef.current || keepEnd) element.scrollTop = element.scrollHeight
+      const editor = document.activeElement
+      if (resized && editor instanceof HTMLTextAreaElement && element.contains(editor)) editor.scrollIntoView({ block: 'nearest' })
+      sizeRef.current = { client: element.clientHeight, scroll: element.scrollHeight }
+      setAtBottom(isAtBottom(element))
+    })
+    observer.observe(element)
+    observer.observe(content)
+    return () => observer.disconnect()
+  }, [layoutTurn])
+
+  // After sending, bring the question to the top once it has been rendered.
+  useLayoutEffect(() => {
+    const top = layoutTurn()
+    if (!pendingScrollRef.current || top === undefined) return
+    pendingScrollRef.current = false
+    scrollRef.current?.scrollTo({ top, behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
+  }, [messages, layoutTurn])
+
+  const handleScroll = () => {
+    const element = scrollRef.current
+    if (!element) return
+    const bottom = isAtBottom(element)
+    const top = element.scrollTop
+    // New text can land between the reader's scroll and this event, so resuming allows more slack.
+    const nearBottom = element.scrollHeight - top - element.clientHeight < 160
+    if (!bottom && top < lastTopRef.current) followRef.current = false
+    else if (nearBottom && userScrollRef.current && top > lastTopRef.current) followRef.current = true
+    lastTopRef.current = top
+    setAtBottom(bottom || followRef.current)
   }
 
-  // Auto-resize when input changes
-  useEffect(() => {
-    adjustTextareaHeight()
-  }, [input])
+  // Scrolling up stops following at once, before the next piece of text arrives.
+  const scrollHandlers = {
+    onScroll: handleScroll,
+    onWheel: (event: React.WheelEvent) => {
+      userScrollRef.current = true
+      if (event.deltaY < 0) followRef.current = false
+    },
+    onTouchStart: (event: React.TouchEvent) => {
+      userScrollRef.current = true
+      touchRef.current = event.touches[0].clientY
+    },
+    onTouchMove: (event: React.TouchEvent) => {
+      if (event.touches[0].clientY > touchRef.current + 2) followRef.current = false
+    },
+    onPointerDown: () => { userScrollRef.current = true },
+    onKeyDown: () => { userScrollRef.current = true },
+  }
 
-  // Auto-scroll to bottom when new messages arrive
-  useEffect(() => {
-    const scrollToBottom = () => {
-      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
-    }
-    
-    // Small delay to ensure DOM has updated
-    const timeoutId = setTimeout(scrollToBottom, 100)
-    return () => clearTimeout(timeoutId)
-  }, [messages, isLoading])
+  const respond = async (history: Message[], userMessage: Message) => {
+    const controller = new AbortController()
+    const { signal } = controller
+    requestRef.current = controller
+    const assistantId = createId()
+    const typewriter = createTypewriter({
+      signal,
+      instant: prefersReducedMotion(),
+      onText: content => {
+        // A cleared chat must stay empty.
+        if (requestRef.current !== controller) return
+        setStatus(null)
+        const reply: Message = { id: assistantId, role: 'assistant', content, timestamp: new Date() }
+        setMessages(previous => previous.some(message => message.id === assistantId)
+          ? previous.map(message => message.id === assistantId ? { ...message, content } : message)
+          : [...previous, reply])
+      },
+    })
 
-  const sendMessage = async () => {
-    if ((!input.trim() && pendingImages.length === 0) || isLoading || isIndexingDocuments) return
-
-    const messageText = input.trim() || 'What is in this image?'
-    const messageImages = [...pendingImages]
-
-    const userMessage: Message = {
-      id: Date.now().toString(),
-      role: 'user',
-      content: messageText,
-      timestamp: new Date(),
-      attachments: messageImages,
-    }
-
-    setMessages(prev => [...prev, userMessage])
-    setInput('')
-    // Reset textarea height after sending
-    if (textareaRef.current) {
-      textareaRef.current.style.height = 'auto'
-    }
+    followRef.current = false
+    userScrollRef.current = false
+    anchorRef.current = userMessage.id
+    pendingScrollRef.current = true
+    // The composer shrinks on send; that must not override the scroll to the question.
+    sizeRef.current.client = 0
+    setMessages([...history, userMessage])
     setIsLoading(true)
+    setStatus('Thinking…')
+    setRagNotice(null)
 
     try {
-      const currentMessages = [...messages, userMessage]
-      const ragContext = buildRagContext(messageText, knowledgeDocuments, 4)
-      const response = await fetch('/api/chat', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ 
-          messages: currentMessages.map((message) => ({
-            role: message.role,
-            content: message.content,
-            ...(message.id === userMessage.id && messageImages.length > 0
-              ? { images: messageImages.map((image) => image.dataUrl) }
-              : {}),
-          })),
-          context: ragContext,
-        }),
-      })
+      // Let the message appear before searching large documents.
+      await new Promise(resolve => setTimeout(resolve, 0))
+      const { retrieval, messages: requestMessages, files, usedDocumentIds, usedImageIds } = planReply(history, userMessage, knowledgeDocuments)
+      setMessages(previous => previous.map(message => message.id === userMessage.id ? { ...message, usedDocumentIds, usedImageIds } : message))
+      if (usedImageIds.length) setStatus(usedImageIds.length > 1 ? 'Analyzing images…' : 'Analyzing image…')
+      else if (retrieval.context || retrieval.sections) setStatus('Reading document…')
 
-      if (!response.ok) {
-        const error = await response.json()
-        throw new Error(error.error || 'Failed to get response')
+      let context = retrieval.context
+      if (retrieval.sections) {
+        context = await takeNotes(
+          retrieval.sections,
+          section => knowledgeDocuments.find(document => document.id === section.documentId)?.notes?.[section.key],
+          (section, note) => setKnowledgeDocuments(current => current.map(document => document.id === section.documentId
+            ? { ...document, notes: { ...document.notes, [section.key]: note } }
+            : document)),
+          signal,
+          setStatus
+        )
+        setStatus('Writing the summary…')
       }
 
-      const data = await response.json()
+      const request = () => postChat({
+        messages: requestMessages,
+        context,
+        files,
+        stream: true,
+        ...(retrieval.sections ? { task: 'summary' } : {}),
+      }, signal)
+      const response = retrieval.sections
+        ? await withRateLimit(request, signal, left => setStatus(`Waiting ${left}s for the free rate limit…`))
+        : await request()
 
-      const assistantMessage: Message = {
-        id: (Date.now() + 1).toString(),
-        role: 'assistant',
-        content: data.reply,
-        timestamp: new Date()
-      }
-
-      setMessages(prev => [...prev, assistantMessage])
-      setPendingImages([])
-      const sentImageIds = new Set(messageImages.map((image) => image.id))
-      setKnowledgeDocuments((currentDocuments) =>
-        currentDocuments.filter((document) => !sentImageIds.has(document.id))
-      )
+      const notes = [retrieval.notice, response.headers.get('x-context-trimmed') ? 'Only part of the text fit in this request.' : undefined]
+      const { truncated } = await readReply(response, typewriter.push)
+      await typewriter.finish()
+      if (requestRef.current !== controller || signal.aborted) return
+      if (truncated) notes.push('The answer reached the length limit. Write "continue" for the rest.')
+      setRagNotice(notes.filter(Boolean).join(' ') || null)
     } catch (error) {
+      // Stopping keeps what has been shown.
+      if (signal.aborted || requestRef.current !== controller) return
+      typewriter.flush()
       console.error('Error sending message:', error)
-      
-      const errorMessage: Message = {
-        id: (Date.now() + 1).toString(),
+      setMessages(previous => [...previous, {
+        id: createId(),
         role: 'assistant',
-        content: `Sorry, I encountered an error: ${error instanceof Error ? error.message : 'Unknown error'}. Please check your internet connection or try again later.`,
-        timestamp: new Date()
-      }
-
-      setMessages(prev => [...prev, errorMessage])
+        content: `Sorry, ${error instanceof Error ? error.message : 'an unknown error occurred.'}`,
+        timestamp: new Date(),
+        isError: true,
+      }])
     } finally {
-      setIsLoading(false)
+      if (requestRef.current === controller) {
+        requestRef.current = null
+        setIsLoading(false)
+        setStatus(null)
+      }
     }
   }
 
+  const sendMessage = () => {
+    if ((!input.trim() && pendingImages.length === 0 && pendingDocumentIds.length === 0) || isLoading || uploadRef.current) return
+
+    const userMessage: Message = {
+      id: createId(),
+      role: 'user',
+      content: input.trim() || (pendingImages.length ? 'What is in this image?' : 'Summarize this document'),
+      timestamp: new Date(),
+      attachments: [...pendingImages],
+      documents: knowledgeDocuments.filter(document => pendingDocumentIds.includes(document.id)).map(({ id, name }) => ({ id, name })),
+    }
+
+    setInput('')
+    setPendingImages([])
+    setPendingDocumentIds([])
+    void respond(messages, userMessage)
+  }
+
+  /** Answers a user message again, replacing everything after it. */
+  const resend = (index: number, content?: string) => {
+    const original = messages[index]
+    if (!original || isLoading) return
+    void respond(messages.slice(0, index), content === undefined ? original : { ...original, content })
+  }
+
+  const actionsRef = useRef({ regenerate: () => {}, edit: (_id: string, _content: string) => {} })
+  actionsRef.current = {
+    regenerate: () => resend(messages.map(message => message.role).lastIndexOf('user')),
+    edit: (id, content) => resend(messages.findIndex(message => message.id === id), content),
+  }
+  // Stable callbacks, so that old messages are not rendered again while streaming.
+  const regenerate = useCallback(() => actionsRef.current.regenerate(), [])
+  const editMessage = useCallback((id: string, content: string) => actionsRef.current.edit(id, content), [])
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    // Touch keyboards have no Shift+Enter, so Return adds a line and the arrow sends.
+    if (window.matchMedia('(hover: none) and (pointer: coarse)').matches) return
+    // Safari reports the Enter that ends IME composition only through keyCode 229.
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
       e.preventDefault()
       sendMessage()
     }
   }
 
   const clearChat = () => {
+    requestRef.current?.abort()
+    requestRef.current = null
+    uploadRef.current?.abort()
+    anchorRef.current = undefined
+    followRef.current = false
+    setAtBottom(true)
+    setInput('')
+    setIsLoading(false)
+    setStatus(null)
     setMessages([])
-    localStorage.removeItem(CHAT_HISTORY_STORAGE_KEY)
+    setKnowledgeDocuments([])
+    setPendingImages([])
+    setPendingDocumentIds([])
+    setRagNotice(null)
   }
 
   const toggleTheme = () => {
-    const themes: Theme[] = ['gradient', 'light', 'dark']
-    const currentIndex = themes.indexOf(theme)
-    const nextTheme = themes[(currentIndex + 1) % themes.length]
+    const nextTheme = theme === 'light' ? 'dark' : 'light'
     setTheme(nextTheme)
     localStorage.setItem(CHAT_THEME_STORAGE_KEY, nextTheme)
   }
 
-  const openFilePicker = () => {
-    fileInputRef.current?.click()
+  const openFilePicker = (accept = ACCEPTED_FILES) => {
+    const picker = fileInputRef.current
+    if (!picker) return
+    picker.accept = accept
+    picker.click()
+  }
+
+  const selectSuggestion = (suggestion: Suggestion) => {
+    if (suggestion === 'document') return openFilePicker(DOCUMENT_FILES)
+    if (suggestion === 'image') return openFilePicker(IMAGE_FILES)
+    if (suggestion === 'code') setInput(current => current || 'Help me write code: ')
+    textareaRef.current?.focus()
   }
 
   const removeKnowledgeDocument = (documentId: string) => {
     setKnowledgeDocuments((currentDocuments) =>
       currentDocuments.filter((document) => document.id !== documentId)
     )
+    setRagNotice(null)
     setPendingImages((currentImages) =>
       currentImages.filter((image) => image.id !== documentId)
     )
+    setPendingDocumentIds(ids => ids.filter(id => id !== documentId))
   }
 
   const clearKnowledgeBase = () => {
+    uploadRef.current?.abort()
     setKnowledgeDocuments([])
     setPendingImages([])
+    setPendingDocumentIds([])
     setRagNotice('Knowledge base cleared')
   }
 
   const indexFiles = async (selectedFiles: File[]) => {
-    if (selectedFiles.length === 0) {
-      return
-    }
+    if (!selectedFiles.length || uploadRef.current || isLoading) return
 
+    const controller = new AbortController()
+    uploadRef.current = controller
+    const { signal } = controller
     setIsIndexingDocuments(true)
-    setRagNotice(null)
-
+    const cancelled = new Promise<never>((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let imageCount = pendingImages.length
+    const errors: string[] = []
     try {
-      const indexedDocuments: KnowledgeDocument[] = []
-      const indexedImages: ImageAttachment[] = []
-      const selectedImageCount = selectedFiles.filter((file) => file.type.startsWith('image/')).length
-
-      if (pendingImages.length + selectedImageCount > MAX_VISION_IMAGES) {
-        throw new Error(`You can send up to ${MAX_VISION_IMAGES} images in one message`)
-      }
-
       for (const file of selectedFiles) {
-        const documentId = typeof crypto !== 'undefined' && crypto.randomUUID
-          ? crypto.randomUUID()
-          : `${Date.now()}-${file.name}`
-        const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
-        const isImage = file.type.startsWith('image/')
-        let extractedText = ''
+        if (isImage(file) && imageCount >= MAX_VISION_IMAGES) {
+          errors.push(`You can send up to ${MAX_VISION_IMAGES} images in one message`)
+          continue
+        }
 
-        if (isPdf) {
-          extractedText = await extractPdfText(file)
-        } else if (isImage) {
-          indexedImages.push(await prepareImageAttachment(file, documentId))
-
-          // OCR keeps screenshots searchable later, but vision attachment should
-          // still work when an image contains little or no readable text.
-          try {
-            extractedText = await fetch('/api/extract', {
-              method: 'POST',
-              body: (() => {
-                const formData = new FormData()
-                formData.append('file', file)
-                return formData
-              })(),
-            }).then(async (response) => {
-              const data = await response.json()
-              if (!response.ok) {
-                throw new Error(data.error || `Failed to process ${file.name}`)
-              }
-              return data.text as string
-            })
-          } catch (error) {
-            console.warn(`OCR was unavailable for ${file.name}; sending it to vision directly`, error)
+        const progress = (status: string) => {
+          // A cancelled or cleared upload must not report anything afterwards.
+          if (signal.aborted) return
+          clearTimeout(timer)
+          timer = setTimeout(() => controller.abort(new Error(`${file.name} timed out. Please try again.`)), 120_000)
+          setRagNotice(`${status} · ${file.name}`)
+        }
+        progress('Preparing')
+        try {
+          const attachment = await Promise.race([prepareAttachment(file, signal, progress, knowledgeDocuments), cancelled])
+          signal.throwIfAborted()
+          if ('dataUrl' in attachment) {
+            imageCount++
+            setPendingImages(current => [...current, attachment])
+          } else {
+            // The same file again is already indexed; only attach it.
+            setKnowledgeDocuments(current => current.some(document => document.id === attachment.id) ? current : [...current, attachment])
+            setPendingDocumentIds(ids => ids.includes(attachment.id) ? ids : [...ids, attachment.id])
           }
-        } else {
-          extractedText = await fetch('/api/extract', {
-            method: 'POST',
-            body: (() => {
-              const formData = new FormData()
-              formData.append('file', file)
-              return formData
-            })(),
-          }).then(async (response) => {
-            const data = await response.json()
-            if (!response.ok) {
-              throw new Error(data.error || `Failed to process ${file.name}`)
+        } catch (error) {
+          if (signal.aborted) {
+            if (signal.reason instanceof Error && signal.reason.name !== 'AbortError') {
+              setRagNotice(signal.reason.message)
             }
-            return data.text as string
-          })
+            return
+          }
+          errors.push(`${file.name}: ${error instanceof Error ? error.message : 'Could not read file'}`)
         }
-
-        const chunks = chunkText(extractedText)
-
-        if (chunks.length === 0 && !isImage) {
-          throw new Error(`No usable text was found in ${file.name}`)
-        }
-
-        indexedDocuments.push({
-          id: documentId,
-          name: file.name,
-          mimeType: file.type || 'application/octet-stream',
-          extractedText,
-          chunks,
-          createdAt: new Date().toISOString(),
-        })
       }
-
-      const nextPendingImages = [...pendingImages, ...indexedImages]
-      const visionPayloadCharacters = nextPendingImages.reduce(
-        (total, image) => total + image.dataUrl.length,
-        0
-      )
-
-      if (visionPayloadCharacters > MAX_VISION_PAYLOAD_CHARACTERS) {
-        throw new Error('The combined images are too large. Try fewer or smaller images.')
-      }
-
-      setKnowledgeDocuments((currentDocuments) => [...currentDocuments, ...indexedDocuments])
-      setPendingImages(nextPendingImages)
-      setRagNotice(
-        indexedImages.length > 0
-          ? `Attached ${indexedImages.length} image${indexedImages.length === 1 ? '' : 's'} for vision`
-          : `Indexed ${indexedDocuments.length} file${indexedDocuments.length === 1 ? '' : 's'} for retrieval`
-      )
-    } catch (error) {
-      console.error('Error indexing files:', error)
-      setRagNotice(error instanceof Error ? error.message : 'Failed to index uploaded files')
+      setRagNotice(errors.length ? errors.join(' · ') : null)
     } finally {
+      clearTimeout(timer)
+      uploadRef.current = null
       setIsIndexingDocuments(false)
     }
   }
 
   const handleFileSelection = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const selectedFiles = Array.from(event.target.files ?? [])
-    await indexFiles(selectedFiles)
     event.target.value = ''
+    await indexFiles(selectedFiles)
   }
 
   const hasDraggedFiles = (event: React.DragEvent<HTMLElement>) =>
@@ -477,7 +467,7 @@ export default function Home() {
     dragDepthRef.current = 0
     setIsDraggingFiles(false)
 
-    if (!isIndexingDocuments) {
+    if (!isIndexingDocuments && !isLoading) {
       void indexFiles(Array.from(event.dataTransfer.files))
     }
   }
@@ -512,23 +502,15 @@ export default function Home() {
         return {
           main: 'bg-white',
           container: 'bg-white',
-          message: 'bg-gray-50',
-          input: 'bg-gray-50'
+          message: 'bg-white',
+          input: 'bg-white'
         }
-      case 'dark':
-        return {
-          main: 'bg-gray-900',
-          container: 'bg-gray-800',
-          message: 'bg-gray-900/30',
-          input: 'bg-gray-800/50'
-        }
-      case 'gradient':
       default:
         return {
-          main: 'bg-gradient-to-br from-blue-50 via-purple-50 to-pink-50 dark:from-gray-900 dark:via-purple-900/20 dark:to-gray-800',
-          container: 'bg-white/80 dark:bg-gray-800/90 backdrop-blur-xl',
-          message: 'bg-gradient-to-b from-transparent to-gray-50/30 dark:to-gray-900/30',
-          input: 'bg-white/50 dark:bg-gray-800/50 backdrop-blur-sm'
+          main: 'bg-black',
+          container: 'bg-black',
+          message: 'bg-black',
+          input: 'bg-black'
         }
     }
   }
@@ -537,67 +519,42 @@ export default function Home() {
 
   return (
     <main
-      className={`relative flex h-screen flex-col items-center justify-start sm:justify-center p-0 sm:p-4 md:p-6 transition-colors duration-300 ${themeStyles.main}`}
+      ref={mainRef}
+      className={`${theme} fixed inset-x-0 top-[var(--app-top,0px)] flex h-[var(--app-height,100dvh)] flex-col items-center pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] ${themeStyles.main} ${theme === 'dark' ? 'text-white' : 'text-black'}`}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
       {isDraggingFiles && (
-        <div className="pointer-events-none absolute inset-2 sm:inset-5 z-50 flex items-center justify-center rounded-3xl border-2 border-dashed border-purple-500 bg-purple-500/15 backdrop-blur-sm">
-          <div className="rounded-2xl bg-white/95 dark:bg-gray-900/95 px-7 py-6 text-center shadow-2xl">
-            <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-gradient-to-br from-blue-600 via-purple-600 to-pink-600 text-white shadow-lg">
-              <svg className="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 16V4m0 0L7 9m5-5 5 5M5 20h14" />
-              </svg>
-            </div>
-            <p className="font-semibold text-gray-900 dark:text-gray-100">Drop files to add them</p>
-            <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">PDFs, images, and text files</p>
-          </div>
+        <div className="pointer-events-none absolute inset-2 z-50 flex items-center justify-center rounded-3xl border-2 border-dashed border-neutral-500 bg-white dark:bg-black">
+          <p>Drop files to add them</p>
         </div>
       )}
-      <div className={`w-full max-w-5xl h-full sm:h-[95vh] md:h-[90vh] flex flex-col ${themeStyles.container} rounded-none sm:rounded-2xl shadow-none sm:shadow-2xl overflow-hidden border-0 sm:border border-gray-200/50 dark:border-gray-700/50 transition-colors duration-300`}>
+      <div className={`w-full max-w-5xl h-full min-h-0 flex flex-col ${themeStyles.container}`}>
         {/* Header */}
-        <div className="bg-gradient-to-r from-blue-600 via-purple-600 to-pink-600 text-white p-3 sm:p-5 md:p-6 flex justify-between items-center shadow-lg flex-shrink-0">
+        <div className="app-header px-4 pb-2 pt-[max(0.5rem,env(safe-area-inset-top))] md:pb-4 md:pt-[max(1rem,env(safe-area-inset-top))] flex justify-between items-center flex-shrink-0">
           <div className="flex items-center gap-2 sm:gap-3">
-            <div className="w-9 h-9 sm:w-12 sm:h-12 bg-white/20 rounded-full flex items-center justify-center backdrop-blur-sm">
-              <span className="text-xl sm:text-3xl">🤖</span>
-            </div>
             <div>
-              <h1 className="text-lg sm:text-2xl md:text-3xl font-bold">Ismail_AI</h1>
-              <p className="text-[10px] sm:text-sm text-blue-100 mt-0.5">
-                Powered by {MODEL_PROVIDER} {MODEL_NAME ? `• ${MODEL_NAME}` : 'AI'} ⚡
-              </p>
+              <h1 className="text-lg font-semibold">Ismail_AI</h1>
             </div>
           </div>
           <div className="flex items-center gap-1.5 sm:gap-2">
             {/* Theme Toggle Button */}
             <button
               onClick={toggleTheme}
-              className="p-1.5 sm:p-2.5 bg-white/20 hover:bg-white/30 rounded-lg transition-all duration-200 hover:scale-105 active:scale-95 group"
+              className="tap-size px-3 py-2 rounded-full border border-neutral-400 text-sm"
               title="Change theme"
+              aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
             >
-              {theme === 'gradient' && (
-                <svg className="w-5 h-5 sm:w-6 sm:h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 21a4 4 0 01-4-4V5a2 2 0 012-2h4a2 2 0 012 2v12a4 4 0 01-4 4zm0 0h12a2 2 0 002-2v-4a2 2 0 00-2-2h-2.343M11 7.343l1.657-1.657a2 2 0 012.828 0l2.829 2.829a2 2 0 010 2.828l-8.486 8.485M7 17h.01" />
-                </svg>
-              )}
-              {theme === 'light' && (
-                <svg className="w-5 h-5 sm:w-6 sm:h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" />
-                </svg>
-              )}
-              {theme === 'dark' && (
-                <svg className="w-5 h-5 sm:w-6 sm:h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
-                </svg>
-              )}
+              {theme === 'light' ? 'Dark' : 'Light'}
             </button>
             
-            {messages.length > 0 && (
+            {(messages.length > 0 || knowledgeDocuments.length > 0 || pendingImages.length > 0) && (
               <button
                 onClick={clearChat}
-                className="px-2 py-1.5 sm:px-4 sm:py-2 bg-white/20 hover:bg-white/30 rounded-lg transition-all duration-200 text-[10px] sm:text-sm font-medium hover:scale-105 active:scale-95"
+                aria-label="Clear Chat"
+                className="tap-size px-3 py-2 rounded-full border border-neutral-400 text-sm"
               >
                 <span className="hidden sm:inline">Clear Chat</span>
                 <span className="sm:hidden">Clear</span>
@@ -609,85 +566,82 @@ export default function Home() {
         <input
           ref={fileInputRef}
           type="file"
-          accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.md,.csv,.json,image/*,application/pdf,text/*"
+          accept={ACCEPTED_FILES}
           multiple
           className="hidden"
           onChange={handleFileSelection}
         />
 
         {/* Messages Container */}
-        <div className={`flex-1 overflow-y-auto p-2 sm:p-4 md:p-6 space-y-2 sm:space-y-4 transition-colors duration-300 ${themeStyles.message}`}>
-          {messages.length === 0 ? (
-            <div className="h-full flex items-center justify-center px-4">
-              <div className="text-center text-gray-500 dark:text-gray-400 max-w-md">
-                <div className="text-4xl sm:text-6xl md:text-7xl mb-3 sm:mb-4 animate-bounce">💬</div>
-                <h2 className="text-lg sm:text-2xl md:text-3xl font-semibold mb-2 bg-gradient-to-r from-blue-600 to-purple-600 bg-clip-text text-transparent">
-                  Start a Conversation
-                </h2>
-                <p className="text-xs sm:text-sm md:text-base mb-4">Send a message to begin chatting with AI</p>
-                <div className="mt-4 sm:mt-6 flex flex-wrap gap-2 justify-center">
-                  <div className="px-2 py-1 sm:px-3 sm:py-1.5 bg-blue-100 dark:bg-blue-900/30 rounded-full text-[10px] sm:text-xs">
-                    💡 Ask anything
-                  </div>
-                  <div className="px-2 py-1 sm:px-3 sm:py-1.5 bg-purple-100 dark:bg-purple-900/30 rounded-full text-[10px] sm:text-xs">
-                    🚀 Fast responses
-                  </div>
-                  <div className="px-2 py-1 sm:px-3 sm:py-1.5 bg-pink-100 dark:bg-pink-900/30 rounded-full text-[10px] sm:text-xs">
-                    🎨 Markdown support
-                  </div>
-                </div>
-                <p className="mt-4 sm:mt-6 text-[10px] sm:text-xs text-gray-600 dark:text-gray-300">
-                  This chatbot created by <span className="font-semibold bg-gradient-to-r from-blue-600 via-purple-600 to-pink-600 bg-clip-text text-transparent">Ismail Mohammed</span> (<span className="font-bold text-transparent bg-gradient-to-r from-orange-500 via-red-500 to-pink-500 bg-clip-text">Wedihaji</span>)
-                </p>
-              </div>
-            </div>
-          ) : (
-            <>
-              {messages.map((message) => (
-                <ChatMessage key={message.id} message={message} />
-              ))}
-              {isLoading && (
-                <div className="flex items-start space-x-2 sm:space-x-3 animate-fade-in">
-                  <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-gradient-to-br from-purple-500 to-pink-500 flex items-center justify-center text-white font-bold flex-shrink-0 text-xs sm:text-sm">
-                    AI
-                  </div>
-                  <div className="bg-gray-200 dark:bg-gray-700 rounded-2xl rounded-tl-sm p-3 sm:p-4">
-                    <LoadingDots />
-                  </div>
-                </div>
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          <div
+            ref={scrollRef}
+            {...scrollHandlers}
+            className={`flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain p-4 sm:px-8 [overflow-anchor:none] ${themeStyles.message}`}
+          >
+            <div ref={contentRef} className={messages.length === 0 ? 'h-full' : 'space-y-4 sm:space-y-6'}>
+              {messages.length === 0 ? (
+                <Welcome disabled={isIndexingDocuments} onSelect={selectSuggestion} />
+              ) : (
+                <>
+                  {messages.map((message, index) => (
+                    <ChatMessage
+                      key={message.id}
+                      message={message}
+                      streaming={isLoading && index === messages.length - 1 && message.role === 'assistant'}
+                      disabled={isLoading}
+                      isLastReply={message.role === 'assistant' && index === messages.length - 1}
+                      onRegenerate={regenerate}
+                      onEdit={editMessage}
+                    />
+                  ))}
+                  {isLoading && status && <LoadingDots label={status} />}
+                </>
               )}
-              <div ref={messagesEndRef} />
-            </>
+            </div>
+            <div ref={spacerRef} aria-hidden="true" />
+          </div>
+          {!atBottom && messages.length > 0 && (
+            <button
+              type="button"
+              onClick={scrollToBottom}
+              className="hit-target absolute bottom-2 left-1/2 flex h-9 w-9 -translate-x-1/2 items-center justify-center rounded-full border border-neutral-300 bg-white text-black dark:border-neutral-700 dark:bg-black dark:text-white"
+              aria-label="Scroll to bottom"
+            >
+              ↓
+            </button>
           )}
         </div>
 
         {/* Input Area */}
-        <div className={`border-t border-gray-200 dark:border-gray-700 p-2 sm:p-4 md:p-5 transition-colors duration-300 flex-shrink-0 ${themeStyles.input}`}>
-          <div className={`overflow-hidden rounded-2xl border-2 bg-white shadow-sm transition-all duration-200 dark:bg-gray-700 ${isDraggingFiles ? 'border-purple-500 ring-4 ring-purple-500/15' : 'border-gray-300 focus-within:border-purple-500 focus-within:ring-4 focus-within:ring-purple-500/10 dark:border-gray-600'}`}>
-            {knowledgeDocuments.length > 0 && (
-              <div className="flex items-center gap-2 overflow-x-auto border-b border-gray-200 px-3 py-2 dark:border-gray-600">
-                <div className="flex min-w-0 flex-1 gap-2">
-                  {knowledgeDocuments.map((document) => (
+        <div className={`composer p-3 sm:px-8 flex-shrink-0 pb-[max(0.75rem,env(safe-area-inset-bottom))] ${themeStyles.input}`}>
+          <div className="overflow-hidden rounded-[26px] border border-neutral-300 bg-neutral-100 dark:border-neutral-700 dark:bg-neutral-900">
+            {(pendingDocumentIds.length > 0 || pendingImages.length > 0) && (
+              <div className="flex items-center gap-2 border-b border-gray-200 px-3 py-2 dark:border-gray-600">
+                <div className="flex min-w-0 flex-1 gap-2 overflow-x-auto">
+                  {[...knowledgeDocuments.filter(document => pendingDocumentIds.includes(document.id)), ...pendingImages].map((document) => (
                     <div
                       key={document.id}
-                      className="flex max-w-[220px] flex-none items-center gap-2 rounded-xl border border-gray-200 bg-gray-50 px-2.5 py-1.5 text-xs text-gray-700 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200"
+                      className="flex max-w-[220px] flex-none items-center gap-2 rounded-xl border border-neutral-300 bg-white p-2 text-xs text-black dark:border-neutral-600 dark:bg-neutral-800 dark:text-white"
                     >
-                      {pendingImages.find((image) => image.id === document.id) ? (
+                      {'dataUrl' in document ? (
                         <img
-                          src={pendingImages.find((image) => image.id === document.id)?.dataUrl}
+                          src={document.dataUrl}
                           alt=""
-                          className="h-7 w-7 flex-none rounded-md object-cover"
+                          className="preview-image h-16 w-16 flex-none rounded-md object-cover sm:h-20 sm:w-20"
                         />
                       ) : (
-                        <svg className="h-4 w-4 flex-none text-purple-500" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                        <svg className="h-6 w-6 flex-none" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828L18 9.828a4 4 0 10-5.657-5.657L5.757 10.757a6 6 0 108.486 8.486L20.5 13" />
                         </svg>
                       )}
-                      <span className="truncate">{document.name}</span>
+                      <span className="min-w-0 truncate">{document.name}</span>
                       <button
                         type="button"
+                        // Keeps the keyboard open while removing a file.
+                        onMouseDown={event => event.preventDefault()}
                         onClick={() => removeKnowledgeDocument(document.id)}
-                        className="flex h-5 w-5 flex-none items-center justify-center rounded-full text-gray-400 transition-colors hover:bg-gray-200 hover:text-red-500 dark:hover:bg-gray-600"
+                        className="hit-target relative flex h-6 w-6 flex-none items-center justify-center rounded-full text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-700"
                         aria-label={`Remove ${document.name}`}
                       >
                         ×
@@ -698,7 +652,7 @@ export default function Home() {
                 <button
                   type="button"
                   onClick={clearKnowledgeBase}
-                  className="flex-none text-[10px] font-medium text-gray-500 hover:text-red-500 dark:text-gray-400 sm:text-xs"
+                  className="tap-size flex-none text-xs text-neutral-500 underline"
                 >
                   Clear all
                 </button>
@@ -708,17 +662,14 @@ export default function Home() {
             <div className="flex items-end gap-1.5 p-2 sm:gap-2 sm:p-2.5">
               <button
                 type="button"
-                onClick={openFilePicker}
-                disabled={isIndexingDocuments}
-                className="flex h-9 w-9 flex-none items-center justify-center rounded-full border border-gray-300 text-gray-700 transition-all hover:bg-gray-100 active:scale-95 disabled:cursor-wait disabled:opacity-60 dark:border-gray-500 dark:text-gray-100 dark:hover:bg-gray-600 sm:h-10 sm:w-10"
+                onClick={() => openFilePicker()}
+                disabled={isIndexingDocuments || isLoading}
+                className="hit-target relative flex h-10 w-10 flex-none items-center justify-center rounded-full text-black disabled:opacity-60 dark:text-white"
                 title="Add photos and files"
                 aria-label="Add photos and files"
               >
                 {isIndexingDocuments ? (
-                  <svg className="h-5 w-5 animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                    <circle className="opacity-25" cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="3" />
-                    <path className="opacity-75" fill="currentColor" d="M12 3a9 9 0 00-9 9h3a6 6 0 016-6V3z" />
-                  </svg>
+                  <span aria-hidden="true">...</span>
                 ) : (
                   <svg className="h-5 w-5 sm:h-6 sm:w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 5v14M5 12h14" />
@@ -729,30 +680,25 @@ export default function Home() {
               <textarea
                 ref={textareaRef}
                 value={input}
-                onChange={(e) => {
-                  setInput(e.target.value)
-                  adjustTextareaHeight()
-                }}
+                onChange={(e) => setInput(e.target.value)}
+                aria-label="Message Ismail_AI"
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
-                placeholder="Message AI Chatbot"
-                className="min-h-[40px] max-h-[200px] flex-1 resize-none overflow-y-auto bg-transparent px-1 py-2 text-sm leading-6 text-gray-900 placeholder-gray-500 focus:outline-none disabled:opacity-60 dark:text-gray-100 sm:text-base"
+                placeholder="Message Ismail_AI"
+                className="composer-input min-h-[40px] min-w-0 flex-1 resize-none overflow-y-auto bg-transparent px-1 py-2 text-base leading-6 text-black placeholder-neutral-500 focus:outline-none dark:text-white"
                 rows={1}
-                disabled={isLoading}
               />
 
+              <span className="hidden sm:block self-center text-xs text-neutral-500">{MODEL_PROVIDER}</span>
               <button
                 type="button"
-                onClick={sendMessage}
-                disabled={(!input.trim() && pendingImages.length === 0) || isLoading || isIndexingDocuments}
-                className="flex h-9 w-9 flex-none items-center justify-center rounded-full bg-gradient-to-br from-blue-600 via-purple-600 to-pink-600 text-white shadow-sm transition-all hover:shadow-md active:scale-95 disabled:cursor-not-allowed disabled:from-gray-300 disabled:to-gray-300 disabled:text-gray-500 disabled:shadow-none dark:disabled:from-gray-600 dark:disabled:to-gray-600 dark:disabled:text-gray-400 sm:h-10 sm:w-10"
-                aria-label="Send message"
+                onClick={isLoading ? () => requestRef.current?.abort() : sendMessage}
+                disabled={!isLoading && ((!input.trim() && pendingImages.length === 0 && pendingDocumentIds.length === 0) || isIndexingDocuments)}
+                className="hit-target relative flex h-10 w-10 flex-none items-center justify-center rounded-full bg-black text-white disabled:opacity-30 dark:bg-white dark:text-black"
+                aria-label={isLoading ? 'Stop generating' : 'Send message'}
               >
                 {isLoading ? (
-                  <svg className="h-4 w-4 animate-spin" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" aria-hidden="true">
-                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                  </svg>
+                  <span className="h-3 w-3 rounded-sm bg-current" />
                 ) : (
                   <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.25} d="M12 19V5m0 0-5 5m5-5 5 5" />
@@ -763,9 +709,21 @@ export default function Home() {
           </div>
           <div className="mt-1.5 flex min-h-[16px] items-center justify-center px-2 text-center text-[10px] sm:text-xs">
             {ragNotice ? (
-              <p className="font-medium text-purple-700 dark:text-purple-300">{ragNotice}</p>
+              <p role="status" className="max-h-14 overflow-y-auto break-words text-neutral-600 dark:text-neutral-300" title={ragNotice}>{ragNotice}</p>
             ) : (
-              <p className="hidden text-gray-500 dark:text-gray-400 sm:block">Use + or drag files here • Enter to send • Shift+Enter for new line</p>
+              <p className="disclaimer text-neutral-500">AI can make mistakes.</p>
+            )}
+            {isIndexingDocuments && (
+              <button
+                type="button"
+                className="tap-size ml-2 underline"
+                onClick={() => {
+                  uploadRef.current?.abort()
+                  setRagNotice('Upload cancelled')
+                }}
+              >
+                Cancel
+              </button>
             )}
           </div>
         </div>

@@ -1,7 +1,30 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { recognize } from 'tesseract.js'
+import { createScheduler, createWorker, type Scheduler } from 'tesseract.js'
 
 export const runtime = 'nodejs'
+
+let ocr: Promise<Scheduler> | null = null
+
+// Loading the language data takes far longer than reading a page, so two
+// workers are started once and reused.
+function getOcr() {
+  ocr ??= (async () => {
+    const scheduler = createScheduler()
+    for (let index = 0; index < 2; index++) {
+      // Serverless deployments expose /tmp as the writable cache location.
+      // Avoid writing eng.traineddata into the application directory.
+      scheduler.addWorker(await createWorker('eng+swe', 1, {
+        cachePath: '/tmp',
+        errorHandler: error => console.error('OCR worker error:', error),
+      }))
+    }
+    return scheduler
+  })().catch(error => {
+    ocr = null
+    throw error
+  })
+  return ocr
+}
 
 function isPdfFile(file: File) {
   return file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
@@ -40,9 +63,7 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       )
     } else if (isImageFile(uploadedFile)) {
-      // Serverless deployments expose /tmp as the writable cache location.
-      // Avoid writing eng.traineddata into the application directory.
-      const ocrResult = await recognize(buffer, 'eng', { cachePath: '/tmp' })
+      const ocrResult = await (await getOcr()).addJob('recognize', buffer)
       extractedText = ocrResult.data.text ?? ''
     } else if (isTextFile(uploadedFile)) {
       extractedText = buffer.toString('utf8')
@@ -53,9 +74,9 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    const cleanedText = extractedText.replace(/\s+/g, ' ').trim()
+    const cleanedText = extractedText.replace(/[^\S\n]+/g, ' ').replace(/\s*\n\s*/g, '\n').trim()
 
-    if (!cleanedText) {
+    if (!cleanedText && formData.get('allowEmpty') !== 'true') {
       return NextResponse.json(
         { error: 'No readable text was found in that file' },
         { status: 400 }

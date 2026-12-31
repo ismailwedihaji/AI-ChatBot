@@ -1,18 +1,12 @@
-export default function LoadingDots() {
+export default function LoadingDots({ label }: { label: string }) {
   return (
-    <div className="flex space-x-1">
-      <div
-        className="w-2 h-2 bg-gray-500 dark:bg-gray-400 rounded-full animate-pulse"
-        style={{ animationDelay: '0ms' }}
-      ></div>
-      <div
-        className="w-2 h-2 bg-gray-500 dark:bg-gray-400 rounded-full animate-pulse"
-        style={{ animationDelay: '150ms' }}
-      ></div>
-      <div
-        className="w-2 h-2 bg-gray-500 dark:bg-gray-400 rounded-full animate-pulse"
-        style={{ animationDelay: '300ms' }}
-      ></div>
+    <div role="status" className="flex items-center gap-2 text-sm text-neutral-500">
+      <span aria-hidden="true" className="flex flex-none items-center gap-1 pt-1">
+        {[0, 150, 300].map(delay => (
+          <span key={delay} style={{ animationDelay: `${delay}ms` }} className="h-1.5 w-1.5 animate-bounce rounded-full bg-current motion-reduce:animate-none" />
+        ))}
+      </span>
+      <span>{label}</span>
     </div>
   )
 }

@@ -4,105 +4,137 @@
 
 * {
   box-sizing: border-box;
-  padding: 0;
-  margin: 0;
 }
 
 html,
 body {
-  max-width: 100vw;
-  overflow-x: hidden;
+  margin: 0;
+  width: 100%;
   height: 100%;
+  /* Only the conversation scrolls. */
+  overflow: hidden;
+  overscroll-behavior: none;
 }
 
-/* Fix for mobile viewport height - accounts for browser address bar */
-@supports (-webkit-touch-callout: none) {
-  body {
-    min-height: -webkit-fill-available;
+.composer-input {
+  max-height: 200px;
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  /* About six lines, fewer when the keyboard leaves little room. */
+  .composer-input {
+    max-height: clamp(3.5rem, calc(var(--app-height, 100dvh) * 0.25), 10rem);
+  }
+
+  .prose :where(th, td) {
+    min-width: 6rem;
+  }
+
+  .prose :where(p, li) > .katex {
+    display: inline-block;
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    vertical-align: bottom;
   }
 }
 
-body {
-  color: rgb(var(--foreground-rgb));
-  background: linear-gradient(
-      to bottom,
-      transparent,
-      rgb(var(--background-end-rgb))
-    )
-    rgb(var(--background-start-rgb));
-}
+@media (pointer: coarse) {
+  /* A 44px touch area around a control that looks smaller. The control must be positioned. */
+  .hit-target::after {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 100%;
+    height: 100%;
+    min-width: 44px;
+    min-height: 44px;
+    transform: translate(-50%, -50%);
+  }
 
-@layer utilities {
-  .text-balance {
-    text-wrap: balance;
+  .tap-size {
+    min-width: 44px;
+    min-height: 44px;
   }
-  
-  .animate-fade-in {
-    animation: fadeIn 0.3s ease-in;
-  }
-  
-  @keyframes fadeIn {
-    from {
-      opacity: 0;
-      transform: translateY(10px);
-    }
-    to {
-      opacity: 1;
-      transform: translateY(0);
-    }
-  }
-  
-  /* Mobile-specific full height fix */
-  @media (max-width: 640px) {
-    .mobile-full-height {
-      height: 100dvh; /* Dynamic viewport height */
-      height: 100vh;
-    }
-  }
-}
 
-:root {
-  --foreground-rgb: 0, 0, 0;
-  --background-start-rgb: 214, 219, 220;
-  --background-end-rgb: 255, 255, 255;
-}
+  button {
+    -webkit-tap-highlight-color: transparent;
+  }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --foreground-rgb: 255, 255, 255;
-    --background-start-rgb: 0, 0, 0;
-    --background-end-rgb: 0, 0, 0;
+  button:active:not(:disabled) {
+    opacity: 0.6;
+  }
+
+  /* The keyboard covers the home indicator, so its safe area is not needed. */
+  main[data-keyboard] .composer {
+    padding-bottom: 0.5rem;
+  }
+
+  main[data-short] .app-header {
+    padding-top: max(0.25rem, env(safe-area-inset-top));
+    padding-bottom: 0.25rem;
+  }
+
+  main[data-short] .composer {
+    padding-top: 0.25rem;
+  }
+
+  main[data-short] :is(.disclaimer, .welcome-extra) {
+    display: none;
+  }
+
+  main[data-short] .preview-image {
+    width: 3rem;
+    height: 3rem;
   }
 }
 
-/* Custom scrollbar */
-::-webkit-scrollbar {
-  width: 8px;
+/* Black and white code highlighting. */
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-title,
+.hljs-built_in,
+.hljs-section,
+.hljs-name {
+  font-weight: 700;
 }
 
-::-webkit-scrollbar-track {
-  background: #f1f1f1;
+.hljs-comment,
+.hljs-quote {
+  font-style: italic;
+  opacity: 0.55;
 }
 
-::-webkit-scrollbar-thumb {
-  background: #888;
-  border-radius: 4px;
+.hljs-string,
+.hljs-number,
+.hljs-literal,
+.hljs-regexp {
+  opacity: 0.75;
 }
 
-::-webkit-scrollbar-thumb:hover {
-  background: #555;
+/* Long formulas scroll instead of widening the page. */
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.4em 0;
 }
 
-@media (prefers-color-scheme: dark) {
-  ::-webkit-scrollbar-track {
-    background: #1f2937;
+@keyframes float {
+  50% { transform: translateY(-8px); }
+}
+
+.float {
+  animation: float 3s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .float {
+    animation: none;
   }
+}
 
-  ::-webkit-scrollbar-thumb {
-    background: #4b5563;
-  }
-
-  ::-webkit-scrollbar-thumb:hover {
-    background: #6b7280;
-  }
+/* Dark native scrollbars and controls in dark mode. */
+.dark {
+  color-scheme: dark;
 }
