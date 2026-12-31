@@ -1,6 +1,6 @@
 # 🤖 AI Chatbot - Next.js + Groq API
 
-A modern, full-stack, multimodal AI chatbot built with **Next.js 14 (App Router)** and **Tailwind CSS**, powered by **Groq's lightning-fast AI API** using the **llama-3.1-8b-instant** model. The app also includes a lightweight **retrieval-augmented generation (RAG)** workflow for uploaded documents and direct vision for images.
+A full-stack multimodal chatbot built with **Next.js 14 (App Router)** and **Tailwind CSS**, powered by the **Groq API**. It includes lightweight document retrieval and direct image input.
 
 ## 🚀 Live Demo
 
@@ -9,13 +9,14 @@ Try out the chatbot live at: [https://ai-chat-bot-eight-alpha.vercel.app/](https
 ## ✨ Features
 
 - 💬 **Real-time chat interface** with user and AI messages
-- 🎨 **Beautiful UI** with gradient backgrounds and smooth animations
+- 🎨 **Light and dark themes** with a simple responsive layout
 - 📱 **Responsive design** that works on mobile and desktop
-- 💾 **Persistent chat history** stored in localStorage
-- 📚 **Lightweight RAG-style retrieval** for uploaded text-based PDFs and text files
+- 💾 **Persistent chat history and attachments** stored in the browser's IndexedDB
+- 📚 **Lightweight RAG-style retrieval** for PDFs and text files
 - 🖼️ **Multimodal support** with vision-ready image attachments
 - ⚡ **Lightning-fast responses** powered by Groq's optimized inference
-- 🌙 **Dark mode support** with system preference detection
+- 🌙 **Dark and light mode support**
+- ⏹️ **Streaming responses** with a stop button
 - ⌨️ **Keyboard shortcuts** (Enter to send, Shift+Enter for new line)
 - 🔄 **Auto-scroll** to latest messages
 - 🎯 **Error handling** with user-friendly messages
@@ -41,7 +42,7 @@ NEXT_PUBLIC_MODEL_NAME=openai/gpt-oss-20b
 ```
 
 - `GROQ_TEXT_MODEL` and `GROQ_VISION_MODEL` are used by the backend for chat and image requests.
-- `NEXT_PUBLIC_MODEL_PROVIDER` and `NEXT_PUBLIC_MODEL_NAME` are displayed in the UI header so the active model/provider is visible in the app.
+- `NEXT_PUBLIC_MODEL_PROVIDER` is displayed beside the composer, with `NEXT_PUBLIC_MODEL_NAME` in its tooltip. These do not select the backend model; use the server-side model variables.
 
 ### Getting a Groq API Key
 
@@ -144,12 +145,12 @@ AI-ChatBot/
 ### Frontend (`app/page.tsx`)
 - Built with React functional components and hooks
 - Uses `useState` to manage chat messages and loading state
-- Reads PDFs and text files locally. PDFs use a bundled PDF.js worker and show progress. For scanned PDFs without selectable text, attach the pages as images.
-- Sends up to three images directly to the vision model with the next message. Images are resized in the browser and never saved to localStorage. The chat UI skips the separate OCR endpoint.
+- Reads PDFs and text files in the browser. PDFs use a bundled PDF.js worker and show progress. Pages without selectable text are rendered and sent to the app's OCR endpoint.
+- Sends up to three recent images to the vision model, including on follow-up questions. Images are resized in the browser and saved with the conversation in IndexedDB.
 - Builds a retrieval context from indexed documents with chunking and relevance ranking
 - Sends POST requests to `/api/chat` with user messages and retrieved context
 - Displays messages in a scrollable chat interface
-- Stores chat history in localStorage for persistence
+- Stores messages, images and indexed documents in IndexedDB; clearing the chat clears the conversation's document context too. Legacy localStorage history is imported.
 - Supports markdown rendering for AI responses
 
 ### Backend (`app/api/chat/route.ts`)
@@ -158,30 +159,28 @@ AI-ChatBot/
 - Authenticates with Groq API using the API key from environment variables
 - Forwards requests to Groq API at `https://api.groq.com/openai/v1/chat/completions`
 - Uses model names configured in `GROQ_TEXT_MODEL` and `GROQ_VISION_MODEL`
-- Model configuration: temperature 0.7, max tokens 1024
-- Parses Groq response and returns: `{ "reply": "AI response" }`
+- Model configuration: temperature 0.7 (0.2 when answering from documents), up to 1024 output tokens for text and 1000 for vision requests
+- Streams Groq's server-sent events when requested; non-streaming requests still return `{ "reply": "AI response" }`
 - Includes comprehensive error handling
 
 ### UI model indicator
-- The app header reads `NEXT_PUBLIC_MODEL_PROVIDER` and `NEXT_PUBLIC_MODEL_NAME`
-- This lets the interface show the active provider/model name, such as `Groq AI • openai/gpt-oss-20b`
+- The composer reads `NEXT_PUBLIC_MODEL_PROVIDER` and `NEXT_PUBLIC_MODEL_NAME`; backend model selection is controlled by the server-side environment variables.
 
 ### Retrieval Layer (`app/lib/rag.ts`)
 - Chunks extracted document text into overlapping passages
 - Ranks chunks against the user query using token overlap
 - Builds a compact context block that is injected into the chat prompt
+- Documents totalling up to 12,000 characters are sent in full with each question. Summaries of larger documents include chunks up to a 20,000-character budget and are explicitly marked incomplete beyond it; there is no multi-pass whole-document summarization.
+- PDF chunks include page numbers. Retrieval is keyword-based, so paraphrases and complex multilingual queries can miss relevant passages.
 
 ### File Extraction (`app/api/extract/route.ts`)
-- Optional standalone OCR for image uploads using Tesseract.js
+- OCR for scanned PDF pages and standalone image uploads using Tesseract.js with English and Swedish language data. The first run may download language data and can be slow; OCR quality depends on scan quality.
 - Plain text handling for `.txt`, `.md`, `.csv`, and `.json` files
 - Returns cleaned text for indexing and retrieval
 
 ### Styling
 - Tailwind CSS for modern, responsive design
-- Custom gradient backgrounds (blue to purple)
-- Smooth animations and transitions
-- Dark mode support with system preference detection
-- Custom scrollbar styling
+- Neutral light and dark themes
 
 ## 🎯 Usage Example
 
@@ -198,6 +197,7 @@ AI-ChatBot/
 - `npm run build` - Build for production
 - `npm start` - Start production server
 - `npm run lint` - Run ESLint
+- `npm test` - Run retrieval tests
 
 ## 🐛 Troubleshooting
 
@@ -209,6 +209,7 @@ AI-ChatBot/
 ### "Groq API error" messages
 - Verify your API key is valid at [console.groq.com](https://console.groq.com)
 - Check if you've exceeded your API rate limit (free tier has limits)
+- For a 429 error, wait for the displayed retry time and check your [Groq limits](https://console.groq.com/settings/limits). Image follow-ups resend recent images and consume additional tokens. If a request itself exceeds the limit, use fewer images or a shorter conversation or document.
 - Ensure you have an active internet connection
 
 ### Network/Connection errors
@@ -222,35 +223,11 @@ AI-ChatBot/
 ## 🎨 Customization
 
 ### Change the AI Model
-Edit `app/api/chat/route.ts` and update the model name. Available Groq models include:
-- `llama-3.1-8b-instant` (current - very fast)
-- `llama-3.1-70b-versatile` (more powerful)
-- `mixtral-8x7b-32768` (large context window)
-- `gemma2-9b-it` (Google's Gemma model)
-
-```typescript
-body: JSON.stringify({
-  model: 'llama-3.1-70b-versatile', // Change this to any Groq model
-  messages: [
-    {
-      role: 'user',
-      content: message
-    }
-  ],
-  temperature: 0.7,
-  max_tokens: 1024,
-}),
-```
+Set `GROQ_TEXT_MODEL` or `GROQ_VISION_MODEL` to a compatible model listed in the [Groq documentation](https://console.groq.com/docs/models).
 
 ### Adjust Response Parameters
 - **temperature** (0.0-1.0): Lower = more focused, Higher = more creative
-- **max_tokens**: Maximum response length (1024 = ~750 words)
-
-### Modify Colors
-Edit `tailwind.config.js` or update gradient classes in components.
-
-### Add Streaming Responses
-Set `stream: true` in the Groq API request and implement streaming logic to display text word-by-word as it's generated.
+- **max_completion_tokens**: Maximum response length (1024 for text, 1000 for vision)
 
 ### Improve RAG
 If you want stronger retrieval quality, you can replace the current keyword-based ranking with embeddings and a vector database, then feed the top matches into the same chat prompt.

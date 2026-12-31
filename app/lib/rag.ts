@@ -3,6 +3,7 @@ export type KnowledgeDocument = {
   name: string
   mimeType: string
   chunks: string[]
+  chunkPages?: number[]
   createdAt: string
 }
 
@@ -12,6 +13,7 @@ export type RankedChunk = {
   chunkIndex: number
   content: string
   score: number
+  page?: number
 }
 
 const TOKEN_PATTERN = new RegExp('[\\p{L}\\p{N}]+', 'gu')
@@ -21,6 +23,8 @@ const COMMON_WORDS = new Set(
     'the and for are was how who what where when why this that these those about from with',
     'does did can you your please tell give have has say says show uploaded attached',
     'file files document documents pdf pdfs summarize summarise summary overview',
+    'och är det den de en ett i på av till för som vad vem hur var när varför detta denna det här',
+    'kan du jag mig min mitt med från om finns fil filer dokument rapport pdf sammanfatta sammanfattning',
   ].join(' ').split(' ')
 )
 
@@ -99,6 +103,7 @@ export function rankChunks(query: string, documents: KnowledgeDocument[], limit 
           chunkIndex,
           content,
           score,
+          page: document.chunkPages?.[chunkIndex],
         })
       }
     })
@@ -119,7 +124,7 @@ function overview(documents: KnowledgeDocument[], limit: number) {
     const count = Math.min(document.chunks.length, Math.ceil((limit - passages.length) / remaining))
     for (let i = 0; i < count; i++) {
       const chunkIndex = count === 1 ? 0 : Math.round(i * (document.chunks.length - 1) / (count - 1))
-      passages.push({ documentName: document.name, chunkIndex, content: document.chunks[chunkIndex] })
+      passages.push({ documentName: document.name, chunkIndex, content: document.chunks[chunkIndex], page: document.chunkPages?.[chunkIndex] })
     }
   }
   return passages
@@ -129,46 +134,76 @@ function overview(documents: KnowledgeDocument[], limit: number) {
 // upload both when selecting excerpts and when asking the model to identify it.
 function refersToUpload(query: string) {
   const normalized = query.trim().replace(/\s+/g, ' ')
-  return /^(?:what(?: is|['’]s) this(?: (?:pdf|document|file))?(?: about)?|explain this|describe this|what does this say)[?.!]*$/i.test(normalized)
+  return /^(?:what(?: is|['’]s) this(?: (?:pdf|document|file))?(?: about)?|explain(?: this| it)?|describe this|what does this say|vad är (?:detta|det här|det)|(?:beskriv|förklara)(?: detta| det här)?)[?.!]*$/i.test(normalized)
 }
+
+// Greetings and questions about the chatbot itself must not be answered from a file.
+function isSmallTalk(query: string) {
+  const normalized = query.trim().replace(/\s+/g, ' ')
+  return /^(?:hi|hello|hey|hej|thanks|thank you|tack|ok|okay|bye|who (?:are|made|created|built|developed) you|what are you|who is your creator|tell me about yourself|vem är du|vem (?:skapade|byggde|gjorde) dig)[?.! ]*$/i.test(normalized)
+}
+
+// Sized for Groq's per-minute token limits, not for the models' context windows.
+const FULL_DOCUMENT_CHARACTERS = 12_000
+const SUMMARY_CHARACTERS = 20_000
 
 export function buildDocumentPrompt(query: string, context: string) {
   const question = refersToUpload(query)
-    ? 'Identify the uploaded document by filename and type, then briefly summarize its contents using specific details from the excerpts.'
+    ? `Identify the uploaded document by filename and type, then briefly summarize its contents using specific details from the excerpts. Answer in the language of the original question: ${query}`
     : query
 
-  return `Uploaded document excerpts:\n${context}\n\nQuestion about the uploaded material:\n${question}`
+  return `Uploaded document excerpts:\n${context}\n\nUser's question:\n${question}`
 }
 
 export function buildRagContext(query: string, documents: KnowledgeDocument[], limit = 4, hasImages = false) {
   if (!documents.length || limit <= 0) return ''
   const lowerQuery = query.toLowerCase()
   const named = documents.filter(doc => lowerQuery.includes(doc.name.toLowerCase()))
-  const asksAboutDocument = named.length > 0 || /\b(pdfs?|documents?|files?|reports?)\b/i.test(query)
-  if (hasImages && !asksAboutDocument) return ''
+  const asksAboutDocument = named.length > 0 || /\b(pdfs?|documents?|files?|reports?|dokument(?:et)?|fil(?:en)?|rapport(?:en)?)\b/i.test(query)
+  if (!asksAboutDocument && (hasImages || isSmallTalk(query))) return ''
 
   const pdfs = /\bpdfs?\b/i.test(query)
     ? documents.filter(doc => doc.mimeType === 'application/pdf' || /\.pdf$/i.test(doc.name))
     : []
-  const sources = named.length ? named : pdfs.length ? pdfs : documents
-  if (refersToUpload(query)) {
-    return formatPassages(overview(sources.slice(-1), limit))
+  let sources = named.length ? named : pdfs.length ? pdfs : documents
+  const needsOverview = /\b(summari[sz]e|summary|overview|summaries|tl;dr|main points|key takeaways|sammanfatta|sammanfattning)\b|överblick/i.test(query)
+  if (!named.length && needsOverview && /\b(this|that|detta|denna|det här)\b/i.test(query)) {
+    sources = sources.slice(-1)
   }
+  if (refersToUpload(query)) sources = sources.slice(-1)
+
+  // Follow-ups such as "the whole thing" or "tell me more" share no words with
+  // the file, and earlier requests are not remembered. Send short files in full
+  // so the model never has to guess what they contain.
+  const passages = sources.flatMap(document => document.chunks.map((content, chunkIndex) => ({
+    documentName: document.name, chunkIndex, content, page: document.chunkPages?.[chunkIndex],
+  })))
+  const totalCharacters = passages.reduce((total, passage) => total + passage.content.length, 0)
+  if (totalCharacters <= FULL_DOCUMENT_CHARACTERS) return formatPassages(passages)
+
+  if (needsOverview) {
+    let remaining = SUMMARY_CHARACTERS
+    const selected = passages.filter(passage => {
+      if (passage.content.length > remaining) return false
+      remaining -= passage.content.length
+      return true
+    })
+    const warning = selected.length < passages.length
+      ? 'Only part of the document fits in the context. State clearly that the summary is incomplete.\n\n'
+      : ''
+    return warning + formatPassages(selected)
+  }
+  if (refersToUpload(query)) return formatPassages(overview(sources, limit))
 
   const ranked = rankChunks(query, sources, limit)
-  const needsOverview = /\b(summari[sz]e|summary|overview|summaries|tl;dr|main points|key takeaways)\b/i.test(query)
-  const passages = !ranked.length && (asksAboutDocument || needsOverview)
-    ? overview(sources, limit)
-    : ranked
-
-  return formatPassages(passages)
+  return formatPassages(ranked.length ? ranked : overview(sources, limit))
 }
 
-function formatPassages(passages: Pick<RankedChunk, 'documentName' | 'chunkIndex' | 'content'>[]) {
+function formatPassages(passages: Pick<RankedChunk, 'documentName' | 'chunkIndex' | 'content' | 'page'>[]) {
   return passages
     .map((chunk, index) => {
       return [
-        `Document ${index + 1}: ${chunk.documentName} (chunk ${chunk.chunkIndex + 1})`,
+        `Document ${index + 1}: ${chunk.documentName} (${chunk.page ? `page ${chunk.page}, ` : ''}chunk ${chunk.chunkIndex + 1})`,
         chunk.content,
       ].join('\n')
     })

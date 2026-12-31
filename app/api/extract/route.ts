@@ -42,7 +42,7 @@ export async function POST(request: NextRequest) {
     } else if (isImageFile(uploadedFile)) {
       // Serverless deployments expose /tmp as the writable cache location.
       // Avoid writing eng.traineddata into the application directory.
-      const ocrResult = await recognize(buffer, 'eng', { cachePath: '/tmp' })
+      const ocrResult = await recognize(buffer, 'eng+swe', { cachePath: '/tmp' })
       extractedText = ocrResult.data.text ?? ''
     } else if (isTextFile(uploadedFile)) {
       extractedText = buffer.toString('utf8')
@@ -55,7 +55,7 @@ export async function POST(request: NextRequest) {
 
     const cleanedText = extractedText.replace(/\s+/g, ' ').trim()
 
-    if (!cleanedText) {
+    if (!cleanedText && formData.get('allowEmpty') !== 'true') {
       return NextResponse.json(
         { error: 'No readable text was found in that file' },
         { status: 400 }

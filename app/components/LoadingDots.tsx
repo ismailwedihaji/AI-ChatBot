@@ -1,18 +1,3 @@
 export default function LoadingDots() {
-  return (
-    <div className="flex space-x-1">
-      <div
-        className="w-2 h-2 bg-gray-500 dark:bg-gray-400 rounded-full animate-pulse"
-        style={{ animationDelay: '0ms' }}
-      ></div>
-      <div
-        className="w-2 h-2 bg-gray-500 dark:bg-gray-400 rounded-full animate-pulse"
-        style={{ animationDelay: '150ms' }}
-      ></div>
-      <div
-        className="w-2 h-2 bg-gray-500 dark:bg-gray-400 rounded-full animate-pulse"
-        style={{ animationDelay: '300ms' }}
-      ></div>
-    </div>
-  )
+  return <p role="status" className="text-sm text-neutral-500">Thinking...</p>
 }

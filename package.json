@@ -8,7 +8,8 @@
     "prebuild": "node scripts/copy-pdfjs.cjs",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
     "next": "^14.2.0",

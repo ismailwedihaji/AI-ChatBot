@@ -76,7 +76,7 @@ async function extractPdfText(file: File, signal: AbortSignal, progress: (status
     const pdf = await task.promise
     const pages: string[] = []
     // Bound the number of live pages and keep text in reading order.
-    const batchSize = 4
+    const batchSize = 2
     for (let first = 1; first <= pdf.numPages; first += batchSize) {
       signal.throwIfAborted()
       const count = Math.min(batchSize, pdf.numPages - first + 1)
@@ -85,16 +85,36 @@ async function extractPdfText(file: File, signal: AbortSignal, progress: (status
         const page = await pdf.getPage(first + offset)
         try {
           const content = await page.getTextContent()
-          return content.items.map(item => 'str' in item ? item.str : '').join(' ').trim()
+          const text = content.items.map(item => 'str' in item ? item.str : '').join(' ').trim()
+          if (text) return text
+
+          progress(`Recognizing scanned page ${first + offset} of ${pdf.numPages}`)
+          const viewport = page.getViewport({ scale: 1.5 })
+          const canvas = document.createElement('canvas')
+          canvas.width = Math.ceil(viewport.width)
+          canvas.height = Math.ceil(viewport.height)
+          const canvasContext = canvas.getContext('2d')
+          if (!canvasContext) throw new Error('Could not render scanned page')
+          await page.render({ canvas, canvasContext, viewport }).promise
+          signal.throwIfAborted()
+          const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'))
+          if (!blob) throw new Error('Could not encode scanned page')
+          const form = new FormData()
+          form.append('file', blob, `page-${first + offset}.png`)
+          form.append('allowEmpty', 'true')
+          const response = await fetch('/api/extract', { method: 'POST', body: form, signal })
+          const result = await response.json()
+          if (!response.ok) throw new Error(`Page ${first + offset}: ${result.error || 'OCR failed'}`)
+          if (typeof result.text !== 'string') throw new Error(`Page ${first + offset}: Invalid OCR response`)
+          return result.text
         } finally {
           page.cleanup()
         }
       }))
       pages.push(...batch)
     }
-    const text = pages.join('\n\n').trim()
-    if (!text) throw new Error('No selectable text. For a scan, attach the pages as images.')
-    return text
+    if (!pages.some(Boolean)) throw new Error('No readable text found in PDF')
+    return pages
   } catch (error) {
     if (error instanceof Error && error.name === 'PasswordException') {
       throw new Error('Please use an unlocked PDF')
@@ -118,17 +138,23 @@ export async function prepareAttachment(
     return { id, name, dataUrl: await prepareImage(file, signal) }
   }
 
-  let text: string
+  let pages: string[]
   if (file.type === 'application/pdf' || /\.pdf$/i.test(name)) {
-    text = await extractPdfText(file, signal, progress)
+    pages = await extractPdfText(file, signal, progress)
   } else if (file.type.startsWith('text/') || /\.(txt|md|csv|json)$/i.test(name)) {
-    text = await file.text()
+    pages = [await file.text()]
   } else {
     throw new Error('Choose a PDF, image or text file')
   }
 
   signal.throwIfAborted()
-  const chunks = chunkText(text)
+  const chunks: string[] = []
+  const chunkPages: number[] = []
+  pages.forEach((text, index) => {
+    const pageChunks = chunkText(text)
+    chunks.push(...pageChunks)
+    chunkPages.push(...pageChunks.map(() => index + 1))
+  })
   if (!chunks.length) throw new Error('No readable text found')
-  return { id, name, mimeType: file.type, chunks, createdAt: new Date().toISOString() }
+  return { id, name, mimeType: file.type, chunks, ...(file.type === 'application/pdf' || /\.pdf$/i.test(name) ? { chunkPages } : {}), createdAt: new Date().toISOString() }
 }

@@ -5,6 +5,7 @@ import ChatMessage from '@/app/components/ChatMessage'
 import LoadingDots from '@/app/components/LoadingDots'
 import { isImage, MAX_VISION_IMAGES, prepareAttachment, type ImageAttachment } from '@/app/lib/attachments'
 import { buildRagContext, type KnowledgeDocument } from '@/app/lib/rag'
+import { loadConversation, saveConversation } from '@/app/lib/chat-storage'
 
 type Message = {
   id: string
@@ -12,9 +13,11 @@ type Message = {
   content: string
   timestamp: Date
   attachments?: ImageAttachment[]
+  documents?: { id: string; name: string }[]
+  isError?: boolean
 }
 
-type Theme = 'light' | 'dark' | 'gradient'
+type Theme = 'light' | 'dark'
 
 const CHAT_HISTORY_STORAGE_KEY = 'chatHistory'
 const CHAT_THEME_STORAGE_KEY = 'chatTheme'
@@ -26,9 +29,13 @@ export default function Home() {
   const [messages, setMessages] = useState<Message[]>([])
   const [input, setInput] = useState('')
   const [isLoading, setIsLoading] = useState(false)
-  const [theme, setTheme] = useState<Theme>('gradient')
+  const [theme, setTheme] = useState<Theme>('light')
   const [knowledgeDocuments, setKnowledgeDocuments] = useState<KnowledgeDocument[]>([])
   const [pendingImages, setPendingImages] = useState<ImageAttachment[]>([])
+  const [pendingDocumentIds, setPendingDocumentIds] = useState<string[]>([])
+  const [hydrated, setHydrated] = useState(false)
+  const [restoring, setRestoring] = useState(true)
+  const [viewportHeight, setViewportHeight] = useState<number>()
   const [isIndexingDocuments, setIsIndexingDocuments] = useState(false)
   const [isDraggingFiles, setIsDraggingFiles] = useState(false)
   const [ragNotice, setRagNotice] = useState<string | null>(null)
@@ -36,79 +43,60 @@ export default function Home() {
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const uploadRef = useRef<AbortController | null>(null)
+  const requestRef = useRef<AbortController | null>(null)
   const dragDepthRef = useRef(0)
 
-  useEffect(() => () => uploadRef.current?.abort(), [])
+  useEffect(() => () => { uploadRef.current?.abort(); requestRef.current?.abort() }, [])
 
-  // Load chat history from localStorage on mount
   useEffect(() => {
-    const savedMessages = localStorage.getItem(CHAT_HISTORY_STORAGE_KEY)
-    if (savedMessages) {
-      try {
-        const parsed = JSON.parse(savedMessages)
-        const messagesWithDates = parsed.map((msg: any) => ({
-          ...msg,
-          timestamp: new Date(msg.timestamp)
-        }))
-        setMessages(messagesWithDates)
-      } catch (error) {
-        console.error('Error loading chat history:', error)
-      }
-    }
-
-    // Load theme from localStorage
-    const savedTheme = localStorage.getItem(CHAT_THEME_STORAGE_KEY) as Theme
-    if (savedTheme) {
-      setTheme(savedTheme)
-    }
-
-    const savedKnowledgeBase = localStorage.getItem(CHAT_KNOWLEDGE_STORAGE_KEY)
-    if (savedKnowledgeBase) {
-      try {
-        const parsedKnowledgeBase = JSON.parse(savedKnowledgeBase)
-        if (Array.isArray(parsedKnowledgeBase)) {
-          // Images are message attachments, not persistent text-only documents.
-          setKnowledgeDocuments(
-            parsedKnowledgeBase.filter(
-              (document) => !document?.mimeType?.startsWith('image/')
-            )
-          )
-        }
-      } catch (error) {
-        console.error('Error loading knowledge base:', error)
-      }
-    }
+    const viewport = window.visualViewport
+    if (!viewport) return
+    const update = () => setViewportHeight(viewport.height)
+    update()
+    viewport.addEventListener('resize', update)
+    return () => viewport.removeEventListener('resize', update)
   }, [])
 
-  // Save chat history to localStorage whenever messages change
   useEffect(() => {
-    if (messages.length > 0) {
-      // Image data URLs are intentionally not persisted because localStorage is small.
-      const messagesWithoutImages = messages.map(({ attachments, ...message }) => message)
+    const load = async () => {
       try {
-        localStorage.setItem(CHAT_HISTORY_STORAGE_KEY, JSON.stringify(messagesWithoutImages))
-      } catch {
-        setRagNotice('Storage full. New messages are available in this tab only.')
+        const saved = await loadConversation<{
+          messages: Message[]
+          documents: KnowledgeDocument[]
+          pendingImages?: ImageAttachment[]
+          pendingDocumentIds?: string[]
+        }>()
+        const legacyMessages = localStorage.getItem(CHAT_HISTORY_STORAGE_KEY)
+        const legacyDocuments = localStorage.getItem(CHAT_KNOWLEDGE_STORAGE_KEY)
+        const restoredMessages: Message[] = saved?.messages ?? (legacyMessages ? JSON.parse(legacyMessages) : [])
+        const restoredDocuments: KnowledgeDocument[] = saved?.documents ?? (legacyDocuments ? JSON.parse(legacyDocuments) : [])
+        setMessages(restoredMessages.map(message => ({ ...message, timestamp: new Date(message.timestamp) })))
+        setKnowledgeDocuments(restoredDocuments.filter(document => !document.mimeType?.startsWith('image/')))
+        setPendingImages(saved?.pendingImages ?? [])
+        setPendingDocumentIds(saved?.pendingDocumentIds ?? [])
+        setHydrated(true)
+      } catch (error) {
+        console.error('Error loading conversation:', error)
+        setRagNotice('Could not load or save chat history in this browser session.')
+      } finally {
+        setRestoring(false)
       }
     }
-  }, [messages])
+    void load()
+    const savedTheme = localStorage.getItem(CHAT_THEME_STORAGE_KEY)
+    if (savedTheme === 'light' || savedTheme === 'dark') setTheme(savedTheme)
+  }, [])
 
   useEffect(() => {
-    if (knowledgeDocuments.length > 0) {
-      try {
-        // Older saved documents also contain a redundant full copy of the text.
-        const saved = knowledgeDocuments.map(({ id, name, mimeType, chunks, createdAt }) =>
-          ({ id, name, mimeType, chunks, createdAt })
-        )
-        localStorage.setItem(CHAT_KNOWLEDGE_STORAGE_KEY, JSON.stringify(saved))
-      } catch {
-        // A failed write leaves previously saved documents intact.
-        setRagNotice('Storage full. New documents are available in this tab only.')
-      }
-    } else {
+    if (!hydrated || isLoading) return
+    void saveConversation({ messages, documents: knowledgeDocuments, pendingImages, pendingDocumentIds }).then(() => {
+      localStorage.removeItem(CHAT_HISTORY_STORAGE_KEY)
       localStorage.removeItem(CHAT_KNOWLEDGE_STORAGE_KEY)
-    }
-  }, [knowledgeDocuments])
+    }).catch(error => {
+      console.error('Error saving conversation:', error)
+      setRagNotice('Could not save chat history. Changes may be lost on refresh.')
+    })
+  }, [messages, knowledgeDocuments, pendingImages, pendingDocumentIds, hydrated, isLoading])
 
   // Auto-resize textarea based on content
   const adjustTextareaHeight = () => {
@@ -126,7 +114,7 @@ export default function Home() {
   // Auto-scroll to bottom when new messages arrive
   useEffect(() => {
     const scrollToBottom = () => {
-      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+      messagesEndRef.current?.scrollIntoView()
     }
     
     // Small delay to ensure DOM has updated
@@ -135,9 +123,9 @@ export default function Home() {
   }, [messages, isLoading])
 
   const sendMessage = async () => {
-    if ((!input.trim() && pendingImages.length === 0) || isLoading || uploadRef.current) return
+    if ((!input.trim() && pendingImages.length === 0 && pendingDocumentIds.length === 0) || isLoading || uploadRef.current || restoring) return
 
-    const messageText = input.trim() || 'What is in this image?'
+    const messageText = input.trim() || (pendingImages.length ? 'What is in this image?' : 'Summarize this document')
     const messageImages = [...pendingImages]
 
     const userMessage: Message = {
@@ -146,34 +134,46 @@ export default function Home() {
       content: messageText,
       timestamp: new Date(),
       attachments: messageImages,
+      documents: knowledgeDocuments.filter(document => pendingDocumentIds.includes(document.id)).map(({ id, name }) => ({ id, name })),
     }
 
     setMessages(prev => [...prev, userMessage])
     setInput('')
+    setPendingImages([])
+    setPendingDocumentIds([])
     // Reset textarea height after sending
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto'
     }
     setIsLoading(true)
+    const controller = new AbortController()
+    requestRef.current = controller
+    const assistantId = crypto.randomUUID()
 
     try {
       const currentMessages = [...messages, userMessage]
-      const ragContext = buildRagContext(messageText, knowledgeDocuments, 4, messageImages.length > 0)
+      const recentImages = currentMessages.flatMap(message => message.attachments ?? []).slice(-MAX_VISION_IMAGES)
+      const recentIds = new Set(recentImages.map(image => image.id))
+      const ragContext = buildRagContext(messageText, knowledgeDocuments, 4, messageImages.length > 0 && pendingDocumentIds.length === 0)
+      if (ragContext.startsWith('Only part of the document')) {
+        setRagNotice('This document exceeds the summary limit. The answer will cover only part of it.')
+      }
       const response = await fetch('/api/chat', {
         method: 'POST',
-        signal: messageImages.length || ragContext ? AbortSignal.timeout(60_000) : undefined,
+        signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ 
-          messages: currentMessages.map((message) => ({
+          messages: currentMessages.filter(message => !message.isError).map((message) => ({
             role: message.role,
             content: message.content,
-            ...(message.id === userMessage.id && messageImages.length > 0
-              ? { images: messageImages.map((image) => image.dataUrl) }
+            ...((message.attachments ?? []).some(image => recentIds.has(image.id))
+              ? { images: message.attachments?.filter(image => recentIds.has(image.id)).map(image => image.dataUrl) }
               : {}),
           })),
           context: ragContext,
+          stream: true,
         }),
       })
 
@@ -182,50 +182,84 @@ export default function Home() {
         throw new Error(error?.error || `Chat request failed (${response.status})`)
       }
 
-      const data = await response.json()
-
-      const assistantMessage: Message = {
-        id: (Date.now() + 1).toString(),
-        role: 'assistant',
-        content: data.reply,
-        timestamp: new Date()
+      let text = ''
+      const append = (delta: string) => {
+        if (!delta) return
+        text += delta
+        setMessages(previous => {
+          const exists = previous.some(message => message.id === assistantId)
+          return exists
+            ? previous.map(message => message.id === assistantId ? { ...message, content: text } : message)
+            : [...previous, { id: assistantId, role: 'assistant', content: text, timestamp: new Date() }]
+        })
       }
-
-      setMessages(prev => [...prev, assistantMessage])
-      setPendingImages([])
-      if (messageImages.length) setRagNotice(null)
+      if (response.headers.get('content-type')?.includes('application/json')) {
+        const data = await response.json()
+        append(data.reply)
+      } else {
+        if (!response.body) throw new Error('Empty response stream')
+        const reader = response.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        let done = false
+        while (true) {
+          const part = await reader.read()
+          buffer += decoder.decode(part.value, { stream: !part.done })
+          const lines = buffer.split('\n')
+          buffer = lines.pop() ?? ''
+          for (const line of lines) {
+            if (!line.startsWith('data:')) continue
+            const data = line.slice(5).trim()
+            if (data === '[DONE]') { done = true; continue }
+            if (!data) continue
+            const event = JSON.parse(data)
+            if (event.error) throw new Error(event.error.message || 'Stream failed')
+            append(event.choices?.[0]?.delta?.content ?? '')
+          }
+          if (part.done) break
+        }
+        if (!done) throw new Error('Response stream ended unexpectedly')
+        if (!text) throw new Error('The model returned an empty response')
+      }
+      if (messageImages.length && !ragContext.startsWith('Only part of the document')) setRagNotice(null)
     } catch (error) {
+      if (controller.signal.aborted) return
       console.error('Error sending message:', error)
       
       const errorMessage: Message = {
-        id: (Date.now() + 1).toString(),
+        id: crypto.randomUUID(),
         role: 'assistant',
-        content: `Sorry, I encountered an error: ${error instanceof Error ? error.message : 'Unknown error'}. Please check your internet connection or try again later.`,
-        timestamp: new Date()
+        content: `Sorry, ${error instanceof Error ? error.message : 'an unknown error occurred.'}`,
+        timestamp: new Date(),
+        isError: true,
       }
 
       setMessages(prev => [...prev, errorMessage])
     } finally {
+      if (requestRef.current === controller) requestRef.current = null
       setIsLoading(false)
     }
   }
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault()
       sendMessage()
     }
   }
 
   const clearChat = () => {
+    requestRef.current?.abort()
+    uploadRef.current?.abort()
     setMessages([])
-    localStorage.removeItem(CHAT_HISTORY_STORAGE_KEY)
+    setKnowledgeDocuments([])
+    setPendingImages([])
+    setPendingDocumentIds([])
+    setRagNotice(null)
   }
 
   const toggleTheme = () => {
-    const themes: Theme[] = ['gradient', 'light', 'dark']
-    const currentIndex = themes.indexOf(theme)
-    const nextTheme = themes[(currentIndex + 1) % themes.length]
+    const nextTheme = theme === 'light' ? 'dark' : 'light'
     setTheme(nextTheme)
     localStorage.setItem(CHAT_THEME_STORAGE_KEY, nextTheme)
   }
@@ -242,12 +276,14 @@ export default function Home() {
     setPendingImages((currentImages) =>
       currentImages.filter((image) => image.id !== documentId)
     )
+    setPendingDocumentIds(ids => ids.filter(id => id !== documentId))
   }
 
   const clearKnowledgeBase = () => {
     uploadRef.current?.abort()
     setKnowledgeDocuments([])
     setPendingImages([])
+    setPendingDocumentIds([])
     setRagNotice('Knowledge base cleared')
   }
 
@@ -274,7 +310,7 @@ export default function Home() {
 
         const progress = (status: string) => {
           clearTimeout(timer)
-          timer = setTimeout(() => controller.abort(new Error(`${file.name} timed out. Please try again.`)), 30_000)
+          timer = setTimeout(() => controller.abort(new Error(`${file.name} timed out. Please try again.`)), 120_000)
           setRagNotice(`${status} · ${file.name}`)
         }
         progress('Preparing')
@@ -286,6 +322,7 @@ export default function Home() {
             setPendingImages(current => [...current, attachment])
           } else {
             setKnowledgeDocuments(current => [...current, attachment])
+            setPendingDocumentIds(ids => [...ids, attachment.id])
           }
           ready++
         } catch (error) {
@@ -383,23 +420,15 @@ export default function Home() {
         return {
           main: 'bg-white',
           container: 'bg-white',
-          message: 'bg-gray-50',
-          input: 'bg-gray-50'
+          message: 'bg-white',
+          input: 'bg-white'
         }
-      case 'dark':
-        return {
-          main: 'bg-gray-900',
-          container: 'bg-gray-800',
-          message: 'bg-gray-900/30',
-          input: 'bg-gray-800/50'
-        }
-      case 'gradient':
       default:
         return {
-          main: 'bg-gradient-to-br from-blue-50 via-purple-50 to-pink-50 dark:from-gray-900 dark:via-purple-900/20 dark:to-gray-800',
-          container: 'bg-white/80 dark:bg-gray-800/90 backdrop-blur-xl',
-          message: 'bg-gradient-to-b from-transparent to-gray-50/30 dark:to-gray-900/30',
-          input: 'bg-white/50 dark:bg-gray-800/50 backdrop-blur-sm'
+          main: 'bg-black',
+          container: 'bg-black',
+          message: 'bg-black',
+          input: 'bg-black'
         }
     }
   }
@@ -408,67 +437,41 @@ export default function Home() {
 
   return (
     <main
-      className={`relative flex h-screen flex-col items-center justify-start sm:justify-center p-0 sm:p-4 md:p-6 transition-colors duration-300 ${themeStyles.main}`}
+      className={`${theme} relative flex h-[100dvh] flex-col items-center ${themeStyles.main} ${theme === 'dark' ? 'text-white' : 'text-black'}`}
+      style={viewportHeight ? { height: viewportHeight } : undefined}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
       {isDraggingFiles && (
-        <div className="pointer-events-none absolute inset-2 sm:inset-5 z-50 flex items-center justify-center rounded-3xl border-2 border-dashed border-purple-500 bg-purple-500/15 backdrop-blur-sm">
-          <div className="rounded-2xl bg-white/95 dark:bg-gray-900/95 px-7 py-6 text-center shadow-2xl">
-            <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-gradient-to-br from-blue-600 via-purple-600 to-pink-600 text-white shadow-lg">
-              <svg className="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 16V4m0 0L7 9m5-5 5 5M5 20h14" />
-              </svg>
-            </div>
-            <p className="font-semibold text-gray-900 dark:text-gray-100">Drop files to add them</p>
-            <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">PDFs, images, and text files</p>
-          </div>
+        <div className="pointer-events-none absolute inset-2 z-50 flex items-center justify-center rounded-3xl border-2 border-dashed border-neutral-500 bg-white dark:bg-black">
+          <p>Drop files to add them</p>
         </div>
       )}
-      <div className={`w-full max-w-5xl h-full sm:h-[95vh] md:h-[90vh] flex flex-col ${themeStyles.container} rounded-none sm:rounded-2xl shadow-none sm:shadow-2xl overflow-hidden border-0 sm:border border-gray-200/50 dark:border-gray-700/50 transition-colors duration-300`}>
+      <div className={`w-full max-w-5xl h-full min-h-0 flex flex-col ${themeStyles.container}`}>
         {/* Header */}
-        <div className="bg-gradient-to-r from-blue-600 via-purple-600 to-pink-600 text-white p-3 sm:p-5 md:p-6 flex justify-between items-center shadow-lg flex-shrink-0">
+        <div className="p-4 flex justify-between items-center flex-shrink-0">
           <div className="flex items-center gap-2 sm:gap-3">
-            <div className="w-9 h-9 sm:w-12 sm:h-12 bg-white/20 rounded-full flex items-center justify-center backdrop-blur-sm">
-              <span className="text-xl sm:text-3xl">🤖</span>
-            </div>
             <div>
-              <h1 className="text-lg sm:text-2xl md:text-3xl font-bold">Ismail_AI</h1>
-              <p className="text-[10px] sm:text-sm text-blue-100 mt-0.5">
-                Powered by {MODEL_PROVIDER} {MODEL_NAME ? `• ${MODEL_NAME}` : 'AI'} ⚡
-              </p>
+              <h1 className="text-lg font-semibold">Ismail_AI</h1>
             </div>
           </div>
           <div className="flex items-center gap-1.5 sm:gap-2">
             {/* Theme Toggle Button */}
             <button
               onClick={toggleTheme}
-              className="p-1.5 sm:p-2.5 bg-white/20 hover:bg-white/30 rounded-lg transition-all duration-200 hover:scale-105 active:scale-95 group"
+              className="px-3 py-2 rounded-full border border-neutral-400 text-sm"
               title="Change theme"
+              aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
             >
-              {theme === 'gradient' && (
-                <svg className="w-5 h-5 sm:w-6 sm:h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M7 21a4 4 0 01-4-4V5a2 2 0 012-2h4a2 2 0 012 2v12a4 4 0 01-4 4zm0 0h12a2 2 0 002-2v-4a2 2 0 00-2-2h-2.343M11 7.343l1.657-1.657a2 2 0 012.828 0l2.829 2.829a2 2 0 010 2.828l-8.486 8.485M7 17h.01" />
-                </svg>
-              )}
-              {theme === 'light' && (
-                <svg className="w-5 h-5 sm:w-6 sm:h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" />
-                </svg>
-              )}
-              {theme === 'dark' && (
-                <svg className="w-5 h-5 sm:w-6 sm:h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
-                </svg>
-              )}
+              {theme === 'light' ? 'Dark' : 'Light'}
             </button>
             
-            {messages.length > 0 && (
+            {(messages.length > 0 || knowledgeDocuments.length > 0 || pendingImages.length > 0) && (
               <button
                 onClick={clearChat}
-                className="px-2 py-1.5 sm:px-4 sm:py-2 bg-white/20 hover:bg-white/30 rounded-lg transition-all duration-200 text-[10px] sm:text-sm font-medium hover:scale-105 active:scale-95"
+                className="px-3 py-2 rounded-full border border-neutral-400 text-sm"
               >
                 <span className="hidden sm:inline">Clear Chat</span>
                 <span className="sm:hidden">Clear</span>
@@ -487,45 +490,18 @@ export default function Home() {
         />
 
         {/* Messages Container */}
-        <div className={`flex-1 overflow-y-auto p-2 sm:p-4 md:p-6 space-y-2 sm:space-y-4 transition-colors duration-300 ${themeStyles.message}`}>
+        <div className={`flex-1 min-h-0 overflow-y-auto p-4 sm:px-8 space-y-6 ${themeStyles.message}`}>
           {messages.length === 0 ? (
             <div className="h-full flex items-center justify-center px-4">
-              <div className="text-center text-gray-500 dark:text-gray-400 max-w-md">
-                <div className="text-4xl sm:text-6xl md:text-7xl mb-3 sm:mb-4 animate-bounce">💬</div>
-                <h2 className="text-lg sm:text-2xl md:text-3xl font-semibold mb-2 bg-gradient-to-r from-blue-600 to-purple-600 bg-clip-text text-transparent">
-                  Start a Conversation
-                </h2>
-                <p className="text-xs sm:text-sm md:text-base mb-4">Send a message to begin chatting with AI</p>
-                <div className="mt-4 sm:mt-6 flex flex-wrap gap-2 justify-center">
-                  <div className="px-2 py-1 sm:px-3 sm:py-1.5 bg-blue-100 dark:bg-blue-900/30 rounded-full text-[10px] sm:text-xs">
-                    💡 Ask anything
-                  </div>
-                  <div className="px-2 py-1 sm:px-3 sm:py-1.5 bg-purple-100 dark:bg-purple-900/30 rounded-full text-[10px] sm:text-xs">
-                    🚀 Fast responses
-                  </div>
-                  <div className="px-2 py-1 sm:px-3 sm:py-1.5 bg-pink-100 dark:bg-pink-900/30 rounded-full text-[10px] sm:text-xs">
-                    🎨 Markdown support
-                  </div>
-                </div>
-                <p className="mt-4 sm:mt-6 text-[10px] sm:text-xs text-gray-600 dark:text-gray-300">
-                  This chatbot created by <span className="font-semibold bg-gradient-to-r from-blue-600 via-purple-600 to-pink-600 bg-clip-text text-transparent">Ismail Mohammed</span> (<span className="font-bold text-transparent bg-gradient-to-r from-orange-500 via-red-500 to-pink-500 bg-clip-text">Wedihaji</span>)
-                </p>
-              </div>
+              <h2 className="text-xl sm:text-3xl font-semibold text-center">How can I help you?</h2>
             </div>
           ) : (
             <>
               {messages.map((message) => (
                 <ChatMessage key={message.id} message={message} />
               ))}
-              {isLoading && (
-                <div className="flex items-start space-x-2 sm:space-x-3 animate-fade-in">
-                  <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-gradient-to-br from-purple-500 to-pink-500 flex items-center justify-center text-white font-bold flex-shrink-0 text-xs sm:text-sm">
-                    AI
-                  </div>
-                  <div className="bg-gray-200 dark:bg-gray-700 rounded-2xl rounded-tl-sm p-3 sm:p-4">
-                    <LoadingDots />
-                  </div>
-                </div>
+              {isLoading && messages[messages.length - 1]?.role === 'user' && (
+                <LoadingDots />
               )}
               <div ref={messagesEndRef} />
             </>
@@ -533,24 +509,24 @@ export default function Home() {
         </div>
 
         {/* Input Area */}
-        <div className={`border-t border-gray-200 dark:border-gray-700 p-2 sm:p-4 md:p-5 transition-colors duration-300 flex-shrink-0 ${themeStyles.input}`}>
-          <div className={`overflow-hidden rounded-2xl border-2 bg-white shadow-sm transition-all duration-200 dark:bg-gray-700 ${isDraggingFiles ? 'border-purple-500 ring-4 ring-purple-500/15' : 'border-gray-300 focus-within:border-purple-500 focus-within:ring-4 focus-within:ring-purple-500/10 dark:border-gray-600'}`}>
-            {(knowledgeDocuments.length > 0 || pendingImages.length > 0) && (
+        <div className={`p-3 sm:px-8 flex-shrink-0 pb-[max(0.75rem,env(safe-area-inset-bottom))] ${themeStyles.input}`}>
+          <div className="overflow-hidden rounded-[26px] border border-neutral-300 bg-neutral-100 dark:border-neutral-700 dark:bg-neutral-900">
+            {(pendingDocumentIds.length > 0 || pendingImages.length > 0) && (
               <div className="flex items-center gap-2 overflow-x-auto border-b border-gray-200 px-3 py-2 dark:border-gray-600">
                 <div className="flex min-w-0 flex-1 gap-2">
-                  {[...knowledgeDocuments, ...pendingImages].map((document) => (
+                  {[...knowledgeDocuments.filter(document => pendingDocumentIds.includes(document.id)), ...pendingImages].map((document) => (
                     <div
                       key={document.id}
-                      className="flex max-w-[220px] flex-none items-center gap-2 rounded-xl border border-gray-200 bg-gray-50 px-2.5 py-1.5 text-xs text-gray-700 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200"
+                      className="flex max-w-[220px] flex-none items-center gap-2 rounded-xl border border-neutral-300 bg-white p-2 text-xs text-black dark:border-neutral-600 dark:bg-neutral-800 dark:text-white"
                     >
                       {'dataUrl' in document ? (
                         <img
                           src={document.dataUrl}
                           alt=""
-                          className="h-7 w-7 flex-none rounded-md object-cover"
+                          className="h-20 w-20 flex-none rounded-md object-cover"
                         />
                       ) : (
-                        <svg className="h-4 w-4 flex-none text-purple-500" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                        <svg className="h-6 w-6 flex-none" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828L18 9.828a4 4 0 10-5.657-5.657L5.757 10.757a6 6 0 108.486 8.486L20.5 13" />
                         </svg>
                       )}
@@ -558,7 +534,7 @@ export default function Home() {
                       <button
                         type="button"
                         onClick={() => removeKnowledgeDocument(document.id)}
-                        className="flex h-5 w-5 flex-none items-center justify-center rounded-full text-gray-400 transition-colors hover:bg-gray-200 hover:text-red-500 dark:hover:bg-gray-600"
+                        className="flex h-6 w-6 flex-none items-center justify-center rounded-full text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-700"
                         aria-label={`Remove ${document.name}`}
                       >
                         ×
@@ -569,7 +545,7 @@ export default function Home() {
                 <button
                   type="button"
                   onClick={clearKnowledgeBase}
-                  className="flex-none text-[10px] font-medium text-gray-500 hover:text-red-500 dark:text-gray-400 sm:text-xs"
+                  className="flex-none text-xs text-neutral-500 underline"
                 >
                   Clear all
                 </button>
@@ -581,15 +557,12 @@ export default function Home() {
                 type="button"
                 onClick={openFilePicker}
                 disabled={isIndexingDocuments || isLoading}
-                className="flex h-9 w-9 flex-none items-center justify-center rounded-full border border-gray-300 text-gray-700 transition-all hover:bg-gray-100 active:scale-95 disabled:cursor-wait disabled:opacity-60 dark:border-gray-500 dark:text-gray-100 dark:hover:bg-gray-600 sm:h-10 sm:w-10"
+                className="flex h-10 w-10 flex-none items-center justify-center rounded-full text-black disabled:opacity-60 dark:text-white"
                 title="Add photos and files"
                 aria-label="Add photos and files"
               >
                 {isIndexingDocuments ? (
-                  <svg className="h-5 w-5 animate-spin" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                    <circle className="opacity-25" cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="3" />
-                    <path className="opacity-75" fill="currentColor" d="M12 3a9 9 0 00-9 9h3a6 6 0 016-6V3z" />
-                  </svg>
+                  <span aria-hidden="true">...</span>
                 ) : (
                   <svg className="h-5 w-5 sm:h-6 sm:w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 5v14M5 12h14" />
@@ -606,24 +579,21 @@ export default function Home() {
                 }}
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
-                placeholder="Message AI Chatbot"
-                className="min-h-[40px] max-h-[200px] flex-1 resize-none overflow-y-auto bg-transparent px-1 py-2 text-sm leading-6 text-gray-900 placeholder-gray-500 focus:outline-none disabled:opacity-60 dark:text-gray-100 sm:text-base"
+                placeholder="Message Ismail_AI"
+                className="min-h-[40px] max-h-[200px] flex-1 resize-none overflow-y-auto bg-transparent px-1 py-2 text-base leading-6 text-black placeholder-neutral-500 focus:outline-none dark:text-white"
                 rows={1}
-                disabled={isLoading}
               />
 
+              <span className="hidden sm:block self-center text-xs text-neutral-500" title={`${MODEL_PROVIDER} · ${MODEL_NAME}`}>{MODEL_PROVIDER}</span>
               <button
                 type="button"
-                onClick={sendMessage}
-                disabled={(!input.trim() && pendingImages.length === 0) || isLoading || isIndexingDocuments}
-                className="flex h-9 w-9 flex-none items-center justify-center rounded-full bg-gradient-to-br from-blue-600 via-purple-600 to-pink-600 text-white shadow-sm transition-all hover:shadow-md active:scale-95 disabled:cursor-not-allowed disabled:from-gray-300 disabled:to-gray-300 disabled:text-gray-500 disabled:shadow-none dark:disabled:from-gray-600 dark:disabled:to-gray-600 dark:disabled:text-gray-400 sm:h-10 sm:w-10"
-                aria-label="Send message"
+                onClick={isLoading ? () => requestRef.current?.abort() : sendMessage}
+                disabled={!isLoading && ((!input.trim() && pendingImages.length === 0 && pendingDocumentIds.length === 0) || isIndexingDocuments || restoring)}
+                className="flex h-10 w-10 flex-none items-center justify-center rounded-full bg-black text-white disabled:opacity-30 dark:bg-white dark:text-black"
+                aria-label={isLoading ? 'Stop generating' : 'Send message'}
               >
                 {isLoading ? (
-                  <svg className="h-4 w-4 animate-spin" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" aria-hidden="true">
-                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                  </svg>
+                  <span className="h-3 w-3 rounded-sm bg-current" />
                 ) : (
                   <svg className="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.25} d="M12 19V5m0 0-5 5m5-5 5 5" />
@@ -634,9 +604,9 @@ export default function Home() {
           </div>
           <div className="mt-1.5 flex min-h-[16px] items-center justify-center px-2 text-center text-[10px] sm:text-xs">
             {ragNotice ? (
-              <p role="status" className="max-h-14 overflow-y-auto break-words font-medium text-purple-700 dark:text-purple-300" title={ragNotice}>{ragNotice}</p>
+              <p role="status" className="max-h-14 overflow-y-auto break-words text-neutral-600 dark:text-neutral-300" title={ragNotice}>{ragNotice}</p>
             ) : (
-              <p className="hidden text-gray-500 dark:text-gray-400 sm:block">Use + or drag files here • Enter to send • Shift+Enter for new line</p>
+              <p className="text-neutral-500">AI can make mistakes.</p>
             )}
             {isIndexingDocuments && (
               <button
