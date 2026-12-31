@@ -29,7 +29,7 @@ function CodeBlock({ children }: { children?: React.ReactNode }) {
         <span>{language ?? 'code'}</span>
         <button
           type="button"
-          className="py-1"
+          className="tap-size py-1"
           onClick={() => void copyText(source).then(() => {
             setCopied(true)
             clearTimeout(timer.current)

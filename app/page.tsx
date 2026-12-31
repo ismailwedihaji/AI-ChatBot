@@ -9,6 +9,7 @@ import { createId, planReply, postChat, readReply, takeNotes, withRateLimit, typ
 import type { KnowledgeDocument } from '@/app/lib/rag'
 import { removeStoredConversations } from '@/app/lib/chat-storage'
 import { createTypewriter } from '@/app/lib/typewriter'
+import { watchViewport } from '@/app/lib/viewport'
 
 type Theme = 'light' | 'dark'
 
@@ -30,7 +31,6 @@ export default function Home() {
   const [knowledgeDocuments, setKnowledgeDocuments] = useState<KnowledgeDocument[]>([])
   const [pendingImages, setPendingImages] = useState<ImageAttachment[]>([])
   const [pendingDocumentIds, setPendingDocumentIds] = useState<string[]>([])
-  const [viewportHeight, setViewportHeight] = useState<number>()
   const [isIndexingDocuments, setIsIndexingDocuments] = useState(false)
   const [isDraggingFiles, setIsDraggingFiles] = useState(false)
   const [ragNotice, setRagNotice] = useState<string | null>(null)
@@ -46,6 +46,9 @@ export default function Home() {
   const touchRef = useRef(0)
   const anchorRef = useRef<string>()
   const pendingScrollRef = useRef(false)
+  // Last size of the conversation area, to notice when the keyboard resizes it.
+  const sizeRef = useRef({ client: 0, scroll: 0 })
+  const mainRef = useRef<HTMLElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const uploadRef = useRef<AbortController | null>(null)
@@ -54,14 +57,28 @@ export default function Home() {
 
   useEffect(() => () => { uploadRef.current?.abort(); requestRef.current?.abort() }, [])
 
-  useEffect(() => {
-    const viewport = window.visualViewport
-    if (!viewport) return
-    const update = () => setViewportHeight(viewport.height)
-    update()
-    viewport.addEventListener('resize', update)
-    return () => viewport.removeEventListener('resize', update)
+  // Auto-resize textarea based on content
+  const adjustTextareaHeight = useCallback(() => {
+    const textarea = textareaRef.current
+    const row = textarea?.parentElement
+    if (!textarea || !row) return
+    const caretAtEnd = textarea.selectionEnd === textarea.value.length
+    const scrolled = textarea.scrollTop
+    // Holding the row's height stops the conversation from jumping while measuring.
+    row.style.minHeight = `${row.offsetHeight}px`
+    textarea.style.height = 'auto'
+    textarea.style.height = `${textarea.scrollHeight}px`
+    row.style.minHeight = ''
+    textarea.scrollTop = caretAtEnd ? textarea.scrollHeight : scrolled
   }, [])
+
+  // A new width, such as after rotating, wraps the draft differently.
+  useEffect(() => watchViewport(mainRef.current!, adjustTextareaHeight), [adjustTextareaHeight])
+
+  // Matches the page behind the app, so the keyboard animation shows no white flash.
+  useEffect(() => {
+    document.body.style.backgroundColor = theme === 'dark' ? '#000' : '#fff'
+  }, [theme])
 
   // A refresh starts a new chat. Delete anything older versions saved.
   useEffect(() => {
@@ -70,18 +87,7 @@ export default function Home() {
     if (savedTheme === 'light' || savedTheme === 'dark') setTheme(savedTheme)
   }, [])
 
-  // Auto-resize textarea based on content
-  const adjustTextareaHeight = () => {
-    if (textareaRef.current) {
-      textareaRef.current.style.height = 'auto'
-      textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 200)}px`
-    }
-  }
-
-  // Auto-resize when input changes
-  useEffect(() => {
-    adjustTextareaHeight()
-  }, [input])
+  useLayoutEffect(adjustTextareaHeight, [input, adjustTextareaHeight])
 
   /**
    * Reserves room below the latest question so it can sit at the top of the
@@ -117,8 +123,15 @@ export default function Home() {
     const content = contentRef.current
     if (!element || !content) return
     const observer = new ResizeObserver(() => {
+      const last = sizeRef.current
+      const resized = last.client > 0 && element.clientHeight !== last.client
+      // Someone reading the end of a chat keeps seeing it when the keyboard opens.
+      const keepEnd = resized && last.scroll - element.scrollTop - last.client < 40 && element.querySelector('article')
       layoutTurn()
-      if (followRef.current) element.scrollTop = element.scrollHeight
+      if (followRef.current || keepEnd) element.scrollTop = element.scrollHeight
+      const editor = document.activeElement
+      if (resized && editor instanceof HTMLTextAreaElement && element.contains(editor)) editor.scrollIntoView({ block: 'nearest' })
+      sizeRef.current = { client: element.clientHeight, scroll: element.scrollHeight }
       setAtBottom(isAtBottom(element))
     })
     observer.observe(element)
@@ -188,6 +201,8 @@ export default function Home() {
     userScrollRef.current = false
     anchorRef.current = userMessage.id
     pendingScrollRef.current = true
+    // The composer shrinks on send; that must not override the scroll to the question.
+    sizeRef.current.client = 0
     setMessages([...history, userMessage])
     setIsLoading(true)
     setStatus('Thinking…')
@@ -268,10 +283,6 @@ export default function Home() {
     setInput('')
     setPendingImages([])
     setPendingDocumentIds([])
-    // Reset textarea height after sending
-    if (textareaRef.current) {
-      textareaRef.current.style.height = 'auto'
-    }
     void respond(messages, userMessage)
   }
 
@@ -292,7 +303,10 @@ export default function Home() {
   const editMessage = useCallback((id: string, content: string) => actionsRef.current.edit(id, content), [])
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    // Touch keyboards have no Shift+Enter, so Return adds a line and the arrow sends.
+    if (window.matchMedia('(hover: none) and (pointer: coarse)').matches) return
+    // Safari reports the Enter that ends IME composition only through keyCode 229.
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
       e.preventDefault()
       sendMessage()
     }
@@ -505,8 +519,8 @@ export default function Home() {
 
   return (
     <main
-      className={`${theme} relative flex h-[100dvh] flex-col items-center ${themeStyles.main} ${theme === 'dark' ? 'text-white' : 'text-black'}`}
-      style={viewportHeight ? { height: viewportHeight } : undefined}
+      ref={mainRef}
+      className={`${theme} fixed inset-x-0 top-[var(--app-top,0px)] flex h-[var(--app-height,100dvh)] flex-col items-center pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] ${themeStyles.main} ${theme === 'dark' ? 'text-white' : 'text-black'}`}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -519,7 +533,7 @@ export default function Home() {
       )}
       <div className={`w-full max-w-5xl h-full min-h-0 flex flex-col ${themeStyles.container}`}>
         {/* Header */}
-        <div className="p-4 flex justify-between items-center flex-shrink-0">
+        <div className="app-header px-4 pb-2 pt-[max(0.5rem,env(safe-area-inset-top))] md:pb-4 md:pt-[max(1rem,env(safe-area-inset-top))] flex justify-between items-center flex-shrink-0">
           <div className="flex items-center gap-2 sm:gap-3">
             <div>
               <h1 className="text-lg font-semibold">Ismail_AI</h1>
@@ -529,7 +543,7 @@ export default function Home() {
             {/* Theme Toggle Button */}
             <button
               onClick={toggleTheme}
-              className="px-3 py-2 rounded-full border border-neutral-400 text-sm"
+              className="tap-size px-3 py-2 rounded-full border border-neutral-400 text-sm"
               title="Change theme"
               aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
             >
@@ -539,7 +553,8 @@ export default function Home() {
             {(messages.length > 0 || knowledgeDocuments.length > 0 || pendingImages.length > 0) && (
               <button
                 onClick={clearChat}
-                className="px-3 py-2 rounded-full border border-neutral-400 text-sm"
+                aria-label="Clear Chat"
+                className="tap-size px-3 py-2 rounded-full border border-neutral-400 text-sm"
               >
                 <span className="hidden sm:inline">Clear Chat</span>
                 <span className="sm:hidden">Clear</span>
@@ -562,9 +577,9 @@ export default function Home() {
           <div
             ref={scrollRef}
             {...scrollHandlers}
-            className={`flex-1 min-h-0 overflow-y-auto p-4 sm:px-8 [overflow-anchor:none] ${themeStyles.message}`}
+            className={`flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain p-4 sm:px-8 [overflow-anchor:none] ${themeStyles.message}`}
           >
-            <div ref={contentRef} className={messages.length === 0 ? 'h-full' : 'space-y-6'}>
+            <div ref={contentRef} className={messages.length === 0 ? 'h-full' : 'space-y-4 sm:space-y-6'}>
               {messages.length === 0 ? (
                 <Welcome disabled={isIndexingDocuments} onSelect={selectSuggestion} />
               ) : (
@@ -590,7 +605,7 @@ export default function Home() {
             <button
               type="button"
               onClick={scrollToBottom}
-              className="absolute bottom-2 left-1/2 flex h-9 w-9 -translate-x-1/2 items-center justify-center rounded-full border border-neutral-300 bg-white text-black dark:border-neutral-700 dark:bg-black dark:text-white"
+              className="hit-target absolute bottom-2 left-1/2 flex h-9 w-9 -translate-x-1/2 items-center justify-center rounded-full border border-neutral-300 bg-white text-black dark:border-neutral-700 dark:bg-black dark:text-white"
               aria-label="Scroll to bottom"
             >
               ↓
@@ -599,11 +614,11 @@ export default function Home() {
         </div>
 
         {/* Input Area */}
-        <div className={`p-3 sm:px-8 flex-shrink-0 pb-[max(0.75rem,env(safe-area-inset-bottom))] ${themeStyles.input}`}>
+        <div className={`composer p-3 sm:px-8 flex-shrink-0 pb-[max(0.75rem,env(safe-area-inset-bottom))] ${themeStyles.input}`}>
           <div className="overflow-hidden rounded-[26px] border border-neutral-300 bg-neutral-100 dark:border-neutral-700 dark:bg-neutral-900">
             {(pendingDocumentIds.length > 0 || pendingImages.length > 0) && (
-              <div className="flex items-center gap-2 overflow-x-auto border-b border-gray-200 px-3 py-2 dark:border-gray-600">
-                <div className="flex min-w-0 flex-1 gap-2">
+              <div className="flex items-center gap-2 border-b border-gray-200 px-3 py-2 dark:border-gray-600">
+                <div className="flex min-w-0 flex-1 gap-2 overflow-x-auto">
                   {[...knowledgeDocuments.filter(document => pendingDocumentIds.includes(document.id)), ...pendingImages].map((document) => (
                     <div
                       key={document.id}
@@ -613,18 +628,20 @@ export default function Home() {
                         <img
                           src={document.dataUrl}
                           alt=""
-                          className="h-20 w-20 flex-none rounded-md object-cover"
+                          className="preview-image h-16 w-16 flex-none rounded-md object-cover sm:h-20 sm:w-20"
                         />
                       ) : (
                         <svg className="h-6 w-6 flex-none" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828L18 9.828a4 4 0 10-5.657-5.657L5.757 10.757a6 6 0 108.486 8.486L20.5 13" />
                         </svg>
                       )}
-                      <span className="truncate">{document.name}</span>
+                      <span className="min-w-0 truncate">{document.name}</span>
                       <button
                         type="button"
+                        // Keeps the keyboard open while removing a file.
+                        onMouseDown={event => event.preventDefault()}
                         onClick={() => removeKnowledgeDocument(document.id)}
-                        className="flex h-6 w-6 flex-none items-center justify-center rounded-full text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-700"
+                        className="hit-target relative flex h-6 w-6 flex-none items-center justify-center rounded-full text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-700"
                         aria-label={`Remove ${document.name}`}
                       >
                         ×
@@ -635,7 +652,7 @@ export default function Home() {
                 <button
                   type="button"
                   onClick={clearKnowledgeBase}
-                  className="flex-none text-xs text-neutral-500 underline"
+                  className="tap-size flex-none text-xs text-neutral-500 underline"
                 >
                   Clear all
                 </button>
@@ -647,7 +664,7 @@ export default function Home() {
                 type="button"
                 onClick={() => openFilePicker()}
                 disabled={isIndexingDocuments || isLoading}
-                className="flex h-10 w-10 flex-none items-center justify-center rounded-full text-black disabled:opacity-60 dark:text-white"
+                className="hit-target relative flex h-10 w-10 flex-none items-center justify-center rounded-full text-black disabled:opacity-60 dark:text-white"
                 title="Add photos and files"
                 aria-label="Add photos and files"
               >
@@ -663,14 +680,12 @@ export default function Home() {
               <textarea
                 ref={textareaRef}
                 value={input}
-                onChange={(e) => {
-                  setInput(e.target.value)
-                  adjustTextareaHeight()
-                }}
+                onChange={(e) => setInput(e.target.value)}
+                aria-label="Message Ismail_AI"
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
                 placeholder="Message Ismail_AI"
-                className="min-h-[40px] max-h-[200px] flex-1 resize-none overflow-y-auto bg-transparent px-1 py-2 text-base leading-6 text-black placeholder-neutral-500 focus:outline-none dark:text-white"
+                className="composer-input min-h-[40px] min-w-0 flex-1 resize-none overflow-y-auto bg-transparent px-1 py-2 text-base leading-6 text-black placeholder-neutral-500 focus:outline-none dark:text-white"
                 rows={1}
               />
 
@@ -679,7 +694,7 @@ export default function Home() {
                 type="button"
                 onClick={isLoading ? () => requestRef.current?.abort() : sendMessage}
                 disabled={!isLoading && ((!input.trim() && pendingImages.length === 0 && pendingDocumentIds.length === 0) || isIndexingDocuments)}
-                className="flex h-10 w-10 flex-none items-center justify-center rounded-full bg-black text-white disabled:opacity-30 dark:bg-white dark:text-black"
+                className="hit-target relative flex h-10 w-10 flex-none items-center justify-center rounded-full bg-black text-white disabled:opacity-30 dark:bg-white dark:text-black"
                 aria-label={isLoading ? 'Stop generating' : 'Send message'}
               >
                 {isLoading ? (
@@ -696,12 +711,12 @@ export default function Home() {
             {ragNotice ? (
               <p role="status" className="max-h-14 overflow-y-auto break-words text-neutral-600 dark:text-neutral-300" title={ragNotice}>{ragNotice}</p>
             ) : (
-              <p className="text-neutral-500">AI can make mistakes.</p>
+              <p className="disclaimer text-neutral-500">AI can make mistakes.</p>
             )}
             {isIndexingDocuments && (
               <button
                 type="button"
-                className="ml-2 underline"
+                className="tap-size ml-2 underline"
                 onClick={() => {
                   uploadRef.current?.abort()
                   setRagNotice('Upload cancelled')

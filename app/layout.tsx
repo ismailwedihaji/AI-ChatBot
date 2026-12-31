@@ -13,6 +13,10 @@ export const metadata: Metadata = {
 export const viewport: Viewport = {
   width: 'device-width',
   initialScale: 1,
+  // Enables the safe-area insets around notches and gesture bars.
+  viewportFit: 'cover',
+  // Android Chrome then shrinks the page for the keyboard. iOS ignores this.
+  interactiveWidget: 'resizes-content',
 }
 
 export default function RootLayout({

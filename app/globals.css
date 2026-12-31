@@ -11,6 +11,83 @@ body {
   margin: 0;
   width: 100%;
   height: 100%;
+  /* Only the conversation scrolls. */
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+.composer-input {
+  max-height: 200px;
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  /* About six lines, fewer when the keyboard leaves little room. */
+  .composer-input {
+    max-height: clamp(3.5rem, calc(var(--app-height, 100dvh) * 0.25), 10rem);
+  }
+
+  .prose :where(th, td) {
+    min-width: 6rem;
+  }
+
+  .prose :where(p, li) > .katex {
+    display: inline-block;
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    vertical-align: bottom;
+  }
+}
+
+@media (pointer: coarse) {
+  /* A 44px touch area around a control that looks smaller. The control must be positioned. */
+  .hit-target::after {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 100%;
+    height: 100%;
+    min-width: 44px;
+    min-height: 44px;
+    transform: translate(-50%, -50%);
+  }
+
+  .tap-size {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  button {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button:active:not(:disabled) {
+    opacity: 0.6;
+  }
+
+  /* The keyboard covers the home indicator, so its safe area is not needed. */
+  main[data-keyboard] .composer {
+    padding-bottom: 0.5rem;
+  }
+
+  main[data-short] .app-header {
+    padding-top: max(0.25rem, env(safe-area-inset-top));
+    padding-bottom: 0.25rem;
+  }
+
+  main[data-short] .composer {
+    padding-top: 0.25rem;
+  }
+
+  main[data-short] :is(.disclaimer, .welcome-extra) {
+    display: none;
+  }
+
+  main[data-short] .preview-image {
+    width: 3rem;
+    height: 3rem;
+  }
 }
 
 /* Black and white code highlighting. */

@@ -170,3 +170,32 @@ test('charts are drawn only from plain numeric data', () => {
     assert.equal(parseChart(source), null)
   }
 })
+
+test('the app follows the visible area when the keyboard opens, but not when zoomed', async context => {
+  const { watchViewport } = await loadModule('../app/lib/viewport.ts')
+  const viewport = Object.assign(new EventTarget(), { height: 800, offsetTop: 0, scale: 1 })
+  const window = Object.assign(new EventTarget(), { visualViewport: viewport, innerWidth: 390, innerHeight: 800, scrollY: 0 })
+  const document = Object.assign(new EventTarget(), { activeElement: null })
+  Object.assign(globalThis, { window, document, requestAnimationFrame: run => { run(); return 0 }, cancelAnimationFrame: () => {} })
+  context.after(() => { for (const name of ['window', 'document', 'requestAnimationFrame', 'cancelAnimationFrame']) delete globalThis[name] })
+
+  const style = {}
+  const attributes = {}
+  const stop = watchViewport({ style: { setProperty: (name, value) => { style[name] = value } }, toggleAttribute: (name, on) => { attributes[name] = on } })
+  assert.equal(attributes['data-keyboard'], false)
+
+  document.activeElement = { tagName: 'TEXTAREA' }
+  Object.assign(viewport, { height: 460, offsetTop: 120 })
+  viewport.dispatchEvent(new Event('scroll'))
+  assert.deepEqual(style, { '--app-height': '460px', '--app-top': '120px' })
+  assert.deepEqual(attributes, { 'data-keyboard': true, 'data-short': true })
+
+  Object.assign(viewport, { height: 300, scale: 2 })
+  viewport.dispatchEvent(new Event('resize'))
+  assert.equal(style['--app-height'], '460px')
+
+  stop()
+  Object.assign(viewport, { height: 800, scale: 1 })
+  viewport.dispatchEvent(new Event('resize'))
+  assert.equal(style['--app-height'], '460px')
+})

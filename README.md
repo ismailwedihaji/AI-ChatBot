@@ -17,7 +17,7 @@ Try out the chatbot live at: [https://ai-chat-bot-eight-alpha.vercel.app/](https
 - ⚡ **Lightning-fast responses** powered by Groq's optimized inference
 - 🌙 **Dark and light mode support**
 - ⏹️ **Streaming responses** with a stop button
-- ⌨️ **Keyboard shortcuts** (Enter to send, Shift+Enter for new line)
+- ⌨️ **Keyboard shortcuts** (Enter to send, Shift+Enter for new line; on phones and tablets, Return adds a new line and the arrow sends)
 - 🔄 **Controlled scrolling** keeps your question in view; scroll to the bottom to follow the reply
 - 🎯 **Error handling** with user-friendly messages
 - 📝 **Markdown support** for AI responses
